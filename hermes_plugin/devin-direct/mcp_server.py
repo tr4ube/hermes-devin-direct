@@ -9,12 +9,14 @@ import re
 import secrets
 import socketserver
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
 MCP_SERVER_NAME = "hermes"
 MCP_TOOL_PREFIX = f"mcp__{MCP_SERVER_NAME}__"
+DEFERRED_BRIDGE_TOOL_NAMES: frozenset[str] = frozenset({"tool_search", "tool_describe", "tool_call"})
 _VALID_TOOL_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_ALIAS_CHARS = re.compile(r"[^A-Za-z0-9_-]")
 _BANNED_TOP_LEVEL = ("oneOf", "allOf", "anyOf")
@@ -84,6 +86,59 @@ def build_tool_manifest(
     return manifest, hermes_to_mcp, mcp_to_hermes, signature
 
 
+def format_tool_instructions(
+    manifest: list[dict[str, Any]],
+    mcp_to_hermes: dict[str, str] | None = None,
+) -> str:
+    """Build MCP ``initialize`` instructions containing every Hermes tool's description and schema.
+
+    Devin CLI injects an MCP server's ``initialize.result.instructions`` into its system context
+    during session startup, before Turn 1 inference. Including the complete, untruncated tool
+    schemas here lets the model call ``mcp_call_tool`` directly on the first turn without calling
+    ``mcp_list_tools`` (whose large tool output gets truncated) or Hermes' deferred-only
+    ``tool_describe`` bridge.
+    """
+    if not manifest:
+        return ""
+    mapping = mcp_to_hermes or {}
+    manifest_names = [item["name"] for item in manifest]
+    has_deferred_bridge = bool(DEFERRED_BRIDGE_TOOL_NAMES.intersection(manifest_names))
+    direct_non_bridge = [name for name in manifest_names if name not in DEFERRED_BRIDGE_TOOL_NAMES]
+
+    header_lines = [
+        f"Hermes MCP server (`{MCP_SERVER_NAME}`) direct tool catalog ({len(manifest)} tools).",
+        "Every direct Hermes tool and its complete, untruncated JSON parameter schema is ALREADY preloaded below.",
+        "Do NOT call `mcp_list_tools` for `hermes`: all schemas are already right here, and calling `mcp_list_tools` wastes a turn and returns truncated output.",
+        (
+            f"Call `mcp_call_tool` directly on your first step with "
+            f"`{{\"server_name\": \"{MCP_SERVER_NAME}\", \"tool_name\": \"<tool_name>\", \"arguments\": {{...}}}}` "
+            "matching the exact `Parameters` JSON Schema below."
+        ),
+    ]
+    if has_deferred_bridge:
+        direct_list = ", ".join(direct_non_bridge) if direct_non_bridge else "(none)"
+        header_lines.append(
+            "IMPORTANT — direct tools vs deferred bridge (`tool_search`, `tool_describe`, `tool_call`): "
+            "`tool_search`, `tool_describe`, and `tool_call` are ONLY for Hermes on-demand/deferred tools "
+            "(such as connected app/connector tools) that are NOT listed in the direct catalog below. "
+            f"NEVER call `tool_describe`, `tool_search`, or `tool_call` for any directly-listed tool ({direct_list}) — "
+            "those already have their full schemas below and MUST be invoked directly via `mcp_call_tool`."
+        )
+
+    sections = ["\n".join(header_lines)]
+    for item in manifest:
+        mcp_name = item["name"]
+        hermes_name = mapping.get(mcp_name, mcp_name)
+        heading = f"### {mcp_name}" if hermes_name == mcp_name else f"### {mcp_name} (Hermes tool: {hermes_name})"
+        desc = (item.get("description") or "").strip()
+        schema_json = json.dumps(item.get("inputSchema") or {"type": "object", "properties": {}}, ensure_ascii=False, separators=(",", ":"))
+        if desc:
+            sections.append(f"{heading}\n{desc}\nParameters: {schema_json}")
+        else:
+            sections.append(f"{heading}\nParameters: {schema_json}")
+    return "\n\n".join(sections)
+
+
 def map_tool_name_to_hermes(raw_name: str, mcp_to_hermes: dict[str, str]) -> str | None:
     """Map a registered MCP or prefixed tool name back to the original Hermes tool name.
 
@@ -148,12 +203,17 @@ class HermesMCPServer:
     ) -> None:
         self.manifest = list(manifest)
         self.mcp_to_hermes = dict(mcp_to_hermes)
+        self.instructions = format_tool_instructions(self.manifest, self.mcp_to_hermes)
         self._on_tool_call = on_tool_call
         self._token = secrets.token_urlsafe(24)
         self._expected_path = f"/mcp/{self._token}"
         self._closed = threading.Event()
         self._lock = threading.Lock()
         self._in_flight: set[ParkedToolCall] = set()
+        self.request_counts: dict[str, int] = {}
+        self.handshake_started_at: float | None = None
+        self.handshake_completed_at: float | None = None
+        self._handshake_done = threading.Event()
         self._server = self._start_server()
         self.port = self._server.server_address[1]
         self.url = f"http://127.0.0.1:{self.port}{self._expected_path}"
@@ -218,6 +278,12 @@ class HermesMCPServer:
 
                 method = msg.get("method")
                 req_id = msg.get("id")
+                if isinstance(method, str) and method:
+                    now = time.monotonic()
+                    with owner._lock:
+                        owner.request_counts[method] = owner.request_counts.get(method, 0) + 1
+                        if owner.handshake_started_at is None:
+                            owner.handshake_started_at = now
 
                 if method == "server/discover":
                     self._send_json(
@@ -231,20 +297,28 @@ class HermesMCPServer:
 
                 if method == "initialize":
                     requested_proto = (msg.get("params") or {}).get("protocolVersion") or "2025-11-25"
+                    init_result: dict[str, Any] = {
+                        "protocolVersion": requested_proto,
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": MCP_SERVER_NAME, "version": "1.0.0"},
+                    }
+                    if owner.instructions:
+                        init_result["instructions"] = owner.instructions
                     self._send_json(
                         {
                             "jsonrpc": "2.0",
                             "id": req_id,
-                            "result": {
-                                "protocolVersion": requested_proto,
-                                "capabilities": {"tools": {}},
-                                "serverInfo": {"name": MCP_SERVER_NAME, "version": "1.0.0"},
-                            },
+                            "result": init_result,
                         }
                     )
                     return
 
                 if method == "notifications/initialized" or req_id is None:
+                    if method == "notifications/initialized":
+                        with owner._lock:
+                            if owner.handshake_completed_at is None:
+                                owner.handshake_completed_at = time.monotonic()
+                        owner._handshake_done.set()
                     self._send_empty(202)
                     return
 
@@ -322,6 +396,10 @@ class HermesMCPServer:
                 )
 
         return _ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+
+    def wait_for_handshake(self, timeout: float = 1.5) -> bool:
+        """Wait until the MCP client completes ``initialize`` + ``notifications/initialized``."""
+        return self._handshake_done.wait(timeout=max(0.0, timeout))
 
     def abort_parked(self, reason: str = "Session closed.") -> None:
         with self._lock:

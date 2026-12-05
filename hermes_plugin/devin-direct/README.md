@@ -5,7 +5,8 @@ Hermes Agent model-provider plugin (`devin-direct`, display name **Devin Subscri
 ## Architecture
 
 ### 1. Hermes-Owned Tools via Loopback HTTP MCP (Parked-Turn Bridge)
-- When Hermes passes `tools`, each session starts a private loopback HTTP MCP server (`127.0.0.1:0` on a random per-session `/mcp/<token>` path) and passes it to Devin in `session/new` (`mcpServers`).
+- When Hermes passes `tools`, each session starts a private loopback HTTP MCP server (`127.0.0.1:0` on a random per-session `/mcp/<token>` path) and registers it in the session's isolated `mcp_config.json` (connecting in parallel with ACP boot before `session/new` completes, eliminating Turn-1 MCP init races).
+- The MCP server's `initialize` response returns `instructions` containing every Hermes tool's name (plus original name for aliased long names), description, and normalized JSON `inputSchema`, plus explicit guidance separating directly-listed tools from Hermes' deferred-tool bridge (`tool_search` / `tool_describe` / `tool_call`). Devin injects these instructions into its system context during session startup, so the model can invoke `mcp_call_tool` directly on the first turn without calling `mcp_list_tools` or `tool_describe`.
 - Tool names longer than 50 characters receive a deterministic hash-suffixed alias (`<head>_<sha256[:8]>`) and are mapped back from `mcp__hermes__<alias>` to their original Hermes tool name.
 - When Devin calls a Hermes MCP tool (`tools/call`), the HTTP handler parks on a `threading.Event` and immediately returns an OpenAI `tool_calls` completion (`finish_reason="tool_calls"`) to Hermes.
 - Hermes runs approvals, execution, and persistence, then calls `chat.completions.create()` again with the `role: "tool"` result.
@@ -14,7 +15,7 @@ Hermes Agent model-provider plugin (`devin-direct`, display name **Devin Subscri
 ### 2. Disabling Devin's Built-In Tools & Local Config/Skills/Rules
 Four layers prevent Devin from running its own tools or loading user/project instructions:
 1. **Isolated per-session temp directories**: `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, and an empty `cwd` all live in a private temporary directory removed on close. Only `credentials.toml` is symlinked read-only into `XDG_DATA_HOME/devin/` so Devin reuses the user's existing login without ever writing to `~/.config/devin` or `~/.local/share/devin` and without reading `~/.claude.json`, `~/.agents/skills`, project `AGENTS.md`, or `.windsurf/rules`.
-2. **Private `--config` file**: disables all built-in Devin tools (`disabled_tools`), sets `subagents_enabled: false`, `auto_update: false`, `skip_workspace_trust: true`, `process_model: "in-process"`, allows `mcp__hermes__*` (when tools are present), and denies `Exec(*)`, `Read(**)`, `Write(**)`, `Edit(**)`, `WebFetch(*)`, `WebSearch(*)`. When Hermes sends no tools, `mcp_call_tool` and `mcp_list_tools` are disabled as well.
+2. **Private `--config` file**: disables all built-in Devin tools (`disabled_tools`) and `mcp_list_tools`, sets `subagents_enabled: false`, `auto_update: false`, `skip_workspace_trust: true`, `process_model: "in-process"`, allows `mcp__hermes__*` (when tools are present), and denies `Exec(*)`, `Read(**)`, `Write(**)`, `Edit(**)`, `WebFetch(*)`, `WebSearch(*)`. When Hermes sends no tools, `mcp_call_tool` is disabled as well.
 3. **Empty ACP `clientCapabilities`**: `initialize` advertises `{}` (no `fs` or `terminal` host callbacks).
 4. **ACP `session/request_permission` gate**: only `hermes` MCP requests are allowed; every other permission or host-method request is denied/cancelled.
 

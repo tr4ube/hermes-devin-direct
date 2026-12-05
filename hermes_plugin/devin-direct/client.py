@@ -25,7 +25,7 @@ try:
         DevinRefusalError,
         DevinTimeoutError,
     )
-    from .mcp_server import MCP_SERVER_NAME, MCP_TOOL_PREFIX, build_tool_manifest
+    from .mcp_server import DEFERRED_BRIDGE_TOOL_NAMES, MCP_SERVER_NAME, MCP_TOOL_PREFIX, build_tool_manifest
     from .session import DevinSession, _classify_acp_error
 except ImportError:
     from errors import (
@@ -35,7 +35,7 @@ except ImportError:
         DevinRefusalError,
         DevinTimeoutError,
     )
-    from mcp_server import MCP_SERVER_NAME, MCP_TOOL_PREFIX, build_tool_manifest
+    from mcp_server import DEFERRED_BRIDGE_TOOL_NAMES, MCP_SERVER_NAME, MCP_TOOL_PREFIX, build_tool_manifest
     from session import DevinSession, _classify_acp_error
 
 logger = logging.getLogger(__name__)
@@ -256,15 +256,26 @@ def _tool_content_to_mcp_blocks(content: Any) -> list[dict[str, Any]]:
 def _tool_bridge_instruction(manifest: list[dict[str, Any]]) -> str:
     if not manifest:
         return ""
-    names = ", ".join(item["name"] for item in manifest)
-    return (
-        "<hermes_tools_runtime>\n"
-        f"All tools available to you are provided by the `{MCP_SERVER_NAME}` MCP server ({names}).\n"
-        "Devin built-in tools are disabled; never call or invent `exec`, `read`, `edit`, `write`, `grep`, `glob`, or `skill`.\n"
-        f"Before calling a Hermes tool for the first time in this session, call `mcp_list_tools` with `{{\"server_name\": \"{MCP_SERVER_NAME}\"}}` "
-        f"to load their schemas, then call `{MCP_TOOL_PREFIX}<name>` directly.\n"
-        "</hermes_tools_runtime>"
-    )
+    manifest_names = [item["name"] for item in manifest]
+    names = ", ".join(manifest_names)
+    lines = [
+        "<hermes_tools_runtime>",
+        f"All tools available to you are provided by the `{MCP_SERVER_NAME}` MCP server ({names}).",
+        "Devin built-in tools are disabled; never call or invent `exec`, `read`, `edit`, `write`, `grep`, `glob`, or `skill`.",
+        (
+            f"Skip `mcp_list_tools` completely: the full, untruncated descriptions and JSON parameter schemas for every `{MCP_SERVER_NAME}` tool "
+            f"are already preloaded in the `{MCP_SERVER_NAME}` MCP server instructions above (calling `mcp_list_tools` only wastes a round-trip). "
+            f"Invoke any listed tool immediately via `mcp_call_tool` with `{{\"server_name\": \"{MCP_SERVER_NAME}\", \"tool_name\": \"<name>\", \"arguments\": {{...}}}}`."
+        ),
+    ]
+    if DEFERRED_BRIDGE_TOOL_NAMES.intersection(manifest_names):
+        direct_non_bridge = ", ".join(n for n in manifest_names if n not in DEFERRED_BRIDGE_TOOL_NAMES)
+        lines.append(
+            "`tool_search`, `tool_describe`, and `tool_call` are ONLY for Hermes deferred/on-demand tools (such as connected app/connector tools) not listed above. "
+            f"Never call `tool_describe`, `tool_search`, or `tool_call` for directly-listed tools ({direct_non_bridge}) — call them directly via `mcp_call_tool`."
+        )
+    lines.append("</hermes_tools_runtime>")
+    return "\n".join(lines)
 
 
 def build_fresh_prompt_blocks(

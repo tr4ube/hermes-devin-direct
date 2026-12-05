@@ -86,7 +86,13 @@ BUILTIN_DISABLED_TOOLS: tuple[str, ...] = (
     "mcp_list_servers",
 )
 
-MCP_BRIDGE_TOOLS: tuple[str, ...] = ("mcp_call_tool", "mcp_list_tools")
+# ``mcp_list_tools`` is always disabled because all direct Hermes tool schemas are delivered
+# upfront in the loopback MCP server's ``initialize.result.instructions`` (avoiding an extra
+# round-trip and Devin's truncation of large ``tools/list`` outputs). ``mcp_call_tool`` stays
+# enabled only when Hermes supplies tools.
+MCP_LIST_TOOL = "mcp_list_tools"
+MCP_CALL_TOOL = "mcp_call_tool"
+MCP_BRIDGE_TOOLS: tuple[str, ...] = (MCP_CALL_TOOL, MCP_LIST_TOOL)
 
 BUILTIN_DENY_RULES: tuple[str, ...] = (
     "Exec(*)",
@@ -183,8 +189,9 @@ def _ensure_loopback_no_proxy(env: dict[str, str]) -> None:
 def build_devin_config(has_tools: bool) -> dict[str, Any]:
     """Generate the isolated Devin config.json that disables native tools."""
     disabled = list(BUILTIN_DISABLED_TOOLS)
+    disabled.append(MCP_LIST_TOOL)
     if not has_tools:
-        disabled.extend(MCP_BRIDGE_TOOLS)
+        disabled.append(MCP_CALL_TOOL)
     return {
         "process_model": "in-process",
         "subagents_enabled": False,
@@ -326,6 +333,7 @@ class DevinSession:
         self.turn_count = 0
         self.native_tool_calls: list[str] = []
         self.denied_permissions: list[dict[str, Any]] = []
+        self.startup_timings: dict[str, float] = {}
 
         self._closed = threading.Event()
         self._stdin_lock = threading.Lock()
@@ -406,21 +414,27 @@ class DevinSession:
                 pass
 
         has_tools = bool(self.tools_manifest)
-        config_path = xdg_cfg / "devin" / "config.json"
-        config_path.write_text(json.dumps(build_devin_config(has_tools), indent=2), encoding="utf-8")
-        (xdg_cfg / "devin" / "mcp_config.json").write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
-
-        env["HOME"] = str(home_dir)
-        env["XDG_CONFIG_HOME"] = str(xdg_cfg)
-        env["XDG_DATA_HOME"] = str(xdg_data)
-        _ensure_loopback_no_proxy(env)
-
         if has_tools:
             self.mcp_server = HermesMCPServer(
                 self.tools_manifest,
                 self.mcp_to_hermes,
                 on_tool_call=self._on_mcp_tool_call,
             )
+
+        config_path = xdg_cfg / "devin" / "config.json"
+        config_path.write_text(json.dumps(build_devin_config(has_tools), indent=2), encoding="utf-8")
+        mcp_config: dict[str, Any] = {"mcpServers": {}}
+        if self.mcp_server is not None:
+            mcp_config["mcpServers"][MCP_SERVER_NAME] = {
+                "type": "http",
+                "url": self.mcp_server.url,
+            }
+        (xdg_cfg / "devin" / "mcp_config.json").write_text(json.dumps(mcp_config), encoding="utf-8")
+
+        env["HOME"] = str(home_dir)
+        env["XDG_CONFIG_HOME"] = str(xdg_cfg)
+        env["XDG_DATA_HOME"] = str(xdg_data)
+        _ensure_loopback_no_proxy(env)
 
         argv = build_devin_argv(
             resolved,
@@ -430,6 +444,8 @@ class DevinSession:
             placeholder_model=self.placeholder_model,
         )
 
+        t_start = time.monotonic()
+        t_popen = time.monotonic()
         try:
             self.process = subprocess.Popen(
                 argv,
@@ -450,6 +466,7 @@ class DevinSession:
                 "Install it from https://cli.devin.ai/install.sh or set HERMES_DEVIN_DIRECT_COMMAND/DEVIN_CLI_PATH.",
                 status_code=503,
             ) from exc
+        popen_seconds = time.monotonic() - t_popen
 
         if self.process.stdin is None or self.process.stdout is None:
             raise DevinProcessError("Devin ACP process did not expose stdin/stdout pipes.", status_code=502)
@@ -460,6 +477,7 @@ class DevinSession:
         self._stderr_thread.start()
 
         deadline = time.monotonic() + max(startup_timeout, 1.0)
+        t_init = time.monotonic()
         self._rpc_sync(
             "initialize",
             {
@@ -469,23 +487,15 @@ class DevinSession:
             },
             deadline=deadline,
         )
+        acp_init_seconds = time.monotonic() - t_init
 
-        mcp_servers: list[dict[str, Any]] = []
-        if self.mcp_server is not None:
-            mcp_servers.append(
-                {
-                    "type": "http",
-                    "name": MCP_SERVER_NAME,
-                    "url": self.mcp_server.url,
-                    "headers": [],
-                }
-            )
-
+        t_sess = time.monotonic()
         session_result = self._rpc_sync(
             "session/new",
-            {"cwd": str(work_dir), "mcpServers": mcp_servers},
+            {"cwd": str(work_dir), "mcpServers": []},
             deadline=deadline,
         )
+        acp_session_new_seconds = time.monotonic() - t_sess
         if not isinstance(session_result, dict) or not str(session_result.get("sessionId") or "").strip():
             raise DevinProcessError("Devin ACP session/new did not return a sessionId.", status_code=502)
         self.session_id = str(session_result["sessionId"]).strip()
@@ -494,6 +504,23 @@ class DevinSession:
         clean_model = (self.model or "").strip()
         if clean_model and clean_model != self.placeholder_model:
             self._maybe_select_model(session_result, clean_model, deadline=deadline)
+
+        # Wait briefly if the parallel mcp_config.json handshake has not finished yet so
+        # Turn 1 is guaranteed to see the full tool catalog in initialize.result.instructions.
+        mcp_wait_seconds = 0.0
+        if self.mcp_server is not None:
+            t_wait = time.monotonic()
+            remaining_wait = max(0.0, min(1.5, deadline - t_wait))
+            self.mcp_server.wait_for_handshake(timeout=remaining_wait)
+            mcp_wait_seconds = time.monotonic() - t_wait
+
+        self.startup_timings = {
+            "popen_seconds": round(popen_seconds, 4),
+            "acp_initialize_seconds": round(acp_init_seconds, 4),
+            "acp_session_new_seconds": round(acp_session_new_seconds, 4),
+            "mcp_wait_seconds": round(mcp_wait_seconds, 4),
+            "total_startup_seconds": round(time.monotonic() - t_start, 4),
+        }
 
     def _maybe_select_model(self, session_result: dict[str, Any], requested_model: str, *, deadline: float) -> None:
         options = session_result.get("configOptions") or []

@@ -40,7 +40,13 @@ try:
         DevinTimeoutError,
         classify_api_error,
     )
-    from .mcp_server import HermesMCPServer, MCP_SERVER_NAME, MCP_TOOL_PREFIX, build_tool_manifest
+    from .mcp_server import (
+        HermesMCPServer,
+        MCP_SERVER_NAME,
+        MCP_TOOL_PREFIX,
+        build_tool_manifest,
+        format_tool_instructions,
+    )
     from .session import BUILTIN_DENY_RULES, BUILTIN_DISABLED_TOOLS, DevinSession, build_devin_config
 except ImportError:
     from client import (
@@ -61,7 +67,13 @@ except ImportError:
         DevinTimeoutError,
         classify_api_error,
     )
-    from mcp_server import HermesMCPServer, MCP_SERVER_NAME, MCP_TOOL_PREFIX, build_tool_manifest
+    from mcp_server import (
+        HermesMCPServer,
+        MCP_SERVER_NAME,
+        MCP_TOOL_PREFIX,
+        build_tool_manifest,
+        format_tool_instructions,
+    )
     from session import BUILTIN_DENY_RULES, BUILTIN_DISABLED_TOOLS, DevinSession, build_devin_config
 
 PROVIDER_ID = "devin-direct"
