@@ -20,20 +20,33 @@ DEFERRED_BRIDGE_TOOL_NAMES: frozenset[str] = frozenset({"tool_search", "tool_des
 _VALID_TOOL_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_ALIAS_CHARS = re.compile(r"[^A-Za-z0-9_-]")
 _BANNED_TOP_LEVEL = ("oneOf", "allOf", "anyOf")
-_STRUCTURAL_SCHEMA_KEYS: tuple[str, ...] = (
-    "type",
-    "enum",
-    "const",
-    "required",
-    "additionalProperties",
-    "default",
-    "format",
-    "minimum",
-    "maximum",
-    "minItems",
-    "maxItems",
+_PROSE_SCHEMA_KEYS: frozenset[str] = frozenset({"description", "title", "$comment", "examples"})
+_SCHEMA_MAP_KEYS: frozenset[str] = frozenset(
+    {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"}
+)
+_SCHEMA_LIST_KEYS: frozenset[str] = frozenset({"prefixItems", "anyOf", "oneOf", "allOf"})
+_SUBSCHEMA_KEYS: frozenset[str] = frozenset(
+    {
+        "additionalProperties",
+        "additionalItems",
+        "unevaluatedProperties",
+        "unevaluatedItems",
+        "contains",
+        "propertyNames",
+        "not",
+        "if",
+        "then",
+        "else",
+        "contentSchema",
+    }
 )
 DEFAULT_MCP_TOOLS_LIST_MAX_BYTES = 7500
+_TOOLS_LIST_ID_PLACEHOLDER = "0" * 36  # UUID-sized headroom for JSON-RPC request id
+
+
+def _encode_json_bytes(payload: Any) -> bytes:
+    """Serialize JSON compactly so byte-budget checks match the exact HTTP wire payload."""
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
 def normalize_input_schema(schema: Any) -> dict[str, Any]:
@@ -95,32 +108,76 @@ def build_tool_manifest(
             }
         )
     signature = hashlib.sha256(
-        json.dumps(manifest, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        json.dumps(
+            {"manifest": manifest, "mcp_to_hermes": mcp_to_hermes},
+            sort_keys=True,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
     ).hexdigest()
     return manifest, hermes_to_mcp, mcp_to_hermes, signature
 
 
-def compact_input_schema(schema: Any, *, is_root: bool = True) -> dict[str, Any]:
-    """Strip verbose prose descriptions from a JSON Schema while preserving full parameter structure.
+def compact_input_schema(schema: Any, *, is_root: bool = True) -> dict[str, Any] | bool:
+    """Strip verbose prose annotations from a JSON Schema while preserving its validation contract.
 
-    Keeps every property name, type, enum, required list, default, and nested object/array shape so
-    the model can invoke any Hermes tool accurately without blowing Devin's prompt/truncation budgets.
+    Removes only prose/annotation keys (``description``, ``title``, ``$comment``, ``examples``)
+    from schema objects while preserving every property/definition name, ``$ref``, ``$defs``/
+    ``definitions``, boolean subschemas, combinators, and validation constraints.
     """
     if not isinstance(schema, dict):
+        if not is_root and isinstance(schema, bool):
+            return schema
         return {"type": "object", "properties": {}} if is_root else {}
+
     out: dict[str, Any] = {}
-    for key in _STRUCTURAL_SCHEMA_KEYS:
-        if key in schema:
-            out[key] = schema[key]
-    props = schema.get("properties")
-    if isinstance(props, dict):
-        out["properties"] = {
-            str(pk): compact_input_schema(pv, is_root=False)
-            for pk, pv in props.items()
-        }
-    items = schema.get("items")
-    if isinstance(items, dict):
-        out["items"] = compact_input_schema(items, is_root=False)
+    for key, value in schema.items():
+        if key in _PROSE_SCHEMA_KEYS:
+            continue
+        if key in _SCHEMA_MAP_KEYS:
+            if isinstance(value, dict):
+                out[key] = {
+                    str(sub_key): compact_input_schema(sub_val, is_root=False)
+                    for sub_key, sub_val in value.items()
+                }
+            else:
+                out[key] = value
+        elif key == "dependencies":
+            if isinstance(value, dict):
+                out[key] = {
+                    str(sub_key): (
+                        compact_input_schema(sub_val, is_root=False)
+                        if isinstance(sub_val, (dict, bool))
+                        else sub_val
+                    )
+                    for sub_key, sub_val in value.items()
+                }
+            else:
+                out[key] = value
+        elif key == "items":
+            if isinstance(value, dict):
+                out[key] = compact_input_schema(value, is_root=False)
+            elif isinstance(value, bool):
+                out[key] = value
+            elif isinstance(value, list):
+                out[key] = [compact_input_schema(item, is_root=False) for item in value]
+            else:
+                out[key] = value
+        elif key in _SCHEMA_LIST_KEYS:
+            if isinstance(value, list):
+                out[key] = [compact_input_schema(item, is_root=False) for item in value]
+            else:
+                out[key] = value
+        elif key in _SUBSCHEMA_KEYS:
+            if isinstance(value, dict):
+                out[key] = compact_input_schema(value, is_root=False)
+            elif isinstance(value, bool):
+                out[key] = value
+            else:
+                out[key] = value
+        else:
+            out[key] = value
+
     if is_root:
         out.setdefault("type", "object")
         if out.get("type") == "object" and not isinstance(out.get("properties"), dict):
@@ -130,8 +187,13 @@ def compact_input_schema(schema: Any, *, is_root: bool = True) -> dict[str, Any]
 
 def _compact_type_expr(schema: Any, *, depth: int = 0) -> str:
     """Render a compact TypeScript-like type expression for inline parameter signatures."""
+    if isinstance(schema, bool):
+        return "any" if schema else "never"
     if not isinstance(schema, dict):
         return "any"
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref:
+        return ref.rsplit("/", 1)[-1] or ref
     enum_vals = schema.get("enum")
     if isinstance(enum_vals, list) and enum_vals:
         rendered = [json.dumps(v, ensure_ascii=False) for v in enum_vals[:10]]
@@ -140,14 +202,29 @@ def _compact_type_expr(schema: Any, *, depth: int = 0) -> str:
         return "|".join(rendered)
     if "const" in schema:
         return json.dumps(schema["const"], ensure_ascii=False)
+    for comb_key, joiner in (("anyOf", "|"), ("oneOf", "|"), ("allOf", "&")):
+        branches = schema.get(comb_key)
+        if isinstance(branches, list) and branches and "type" not in schema:
+            if depth >= 2:
+                return "any"
+            rendered_branches = [_compact_type_expr(b, depth=depth + 1) for b in branches[:6]]
+            if len(branches) > 6:
+                rendered_branches.append("...")
+            return joiner.join(rendered_branches)
     raw_type = schema.get("type", "any")
     if isinstance(raw_type, list):
         raw_type = "|".join(str(t) for t in raw_type)
     t_str = str(raw_type or "any")
     if t_str == "array":
         items = schema.get("items")
-        if isinstance(items, dict) and depth < 2:
+        if isinstance(items, (dict, bool)) and depth < 2:
             return f"array<{_compact_type_expr(items, depth=depth + 1)}>"
+        tuple_items = items if isinstance(items, list) else schema.get("prefixItems")
+        if isinstance(tuple_items, list) and tuple_items and depth < 2:
+            inner = ", ".join(_compact_type_expr(it, depth=depth + 1) for it in tuple_items[:6])
+            if len(tuple_items) > 6:
+                inner += ", ..."
+            return f"[{inner}]"
         return "array"
     if t_str == "object":
         props = schema.get("properties")
@@ -203,6 +280,105 @@ def compact_tool_description(
     return first
 
 
+def _tools_list_response_bytes(
+    tools: list[dict[str, Any]],
+    *,
+    next_cursor: str | None = None,
+    request_id: Any = _TOOLS_LIST_ID_PLACEHOLDER,
+) -> int:
+    """Return exact compact JSON-RPC ``tools/list`` response byte length (with request-id headroom)."""
+    result: dict[str, Any] = {"tools": tools}
+    if next_cursor is not None:
+        result["nextCursor"] = next_cursor
+    return len(_encode_json_bytes({"jsonrpc": "2.0", "id": request_id, "result": result}))
+
+
+def _build_compact_entries(
+    manifest: list[dict[str, Any]],
+    *,
+    max_desc: int,
+    include_catalog: bool,
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "name": item["name"],
+            "description": compact_tool_description(
+                item["name"],
+                item.get("description") or "",
+                max_first_line=max_desc,
+                include_deferred_catalog=include_catalog,
+            ),
+            "inputSchema": compact_input_schema(item.get("inputSchema")),
+        }
+        for item in manifest
+    ]
+
+
+def _parse_tools_list_cursor(cursor: Any, page_count: int) -> int | None:
+    if not isinstance(cursor, str) or not cursor or not (cursor.isascii() and cursor.isdigit()):
+        return None
+    idx = int(cursor)
+    if str(idx) != cursor or idx < 0 or idx >= page_count:
+        return None
+    return idx
+
+
+def paginate_tool_manifest(
+    manifest: list[dict[str, Any]],
+    *,
+    max_total_bytes: int = DEFAULT_MCP_TOOLS_LIST_MAX_BYTES,
+) -> list[list[dict[str, Any]]]:
+    """Compact and paginate a ``tools/list`` manifest so every page stays within ``max_total_bytes``.
+
+    Progressively trims prose descriptions while preserving every tool's contract-preserving
+    ``inputSchema``. When the full manifest still exceeds ``max_total_bytes``, splits it into
+    sequential pages so every page's serialized JSON-RPC ``tools/list`` response (including
+    ``nextCursor`` on non-final pages and request ``id`` headroom) fits within ``max_total_bytes``
+    without dropping any tools. An oversized single tool occupies its own page so pagination
+    always makes forward progress.
+    """
+    if not manifest:
+        return []
+
+    candidate: list[dict[str, Any]] = []
+    for max_desc, include_cat in ((120, True), (60, True), (32, False), (0, False)):
+        candidate = _build_compact_entries(manifest, max_desc=max_desc, include_catalog=include_cat)
+        if _tools_list_response_bytes(candidate) <= max_total_bytes:
+            return [candidate]
+
+    item_sizes = [len(_encode_json_bytes(entry)) for entry in candidate]
+    empty_no_cursor = _tools_list_response_bytes([])
+    total = len(candidate)
+    suffix_sizes = [0] * (total + 1)
+    for i in range(total - 1, -1, -1):
+        suffix_sizes[i] = suffix_sizes[i + 1] + item_sizes[i]
+
+    pages: list[list[dict[str, Any]]] = []
+    idx = 0
+    while idx < total:
+        remaining_count = total - idx
+        remaining_bytes = empty_no_cursor + suffix_sizes[idx] + (remaining_count - 1)
+        if remaining_bytes <= max_total_bytes:
+            pages.append(candidate[idx:])
+            break
+
+        next_cursor = str(len(pages) + 1)
+        base_with_cursor = _tools_list_response_bytes([], next_cursor=next_cursor)
+        page: list[dict[str, Any]] = [candidate[idx]]
+        page_bytes = base_with_cursor + item_sizes[idx]
+        idx += 1
+        while idx < total:
+            next_size = page_bytes + 1 + item_sizes[idx]
+            if next_size <= max_total_bytes:
+                page.append(candidate[idx])
+                page_bytes = next_size
+                idx += 1
+            else:
+                break
+        pages.append(page)
+    return pages
+
+
 def compact_tool_manifest(
     manifest: list[dict[str, Any]],
     *,
@@ -210,34 +386,18 @@ def compact_tool_manifest(
 ) -> list[dict[str, Any]]:
     """Produce a compact ``tools/list`` manifest that stays below Devin's tool-output truncation cap.
 
-    Preserves every tool name and full structural ``inputSchema`` (every parameter name, type,
-    enum, required list, and nested object keys), progressively trimming prose descriptions only
-    when needed so late-alphabet tools (``read_file``, ``terminal``, ``tool_describe``) are never cut off.
+    Preserves every tool name and full contract-preserving ``inputSchema``, progressively trimming
+    prose descriptions only when needed so late-alphabet tools (``read_file``, ``terminal``,
+    ``tool_describe``) are never cut off.
     """
     if not manifest:
         return []
 
-    def _build(max_desc: int, include_catalog: bool) -> list[dict[str, Any]]:
-        return [
-            {
-                "name": item["name"],
-                "description": compact_tool_description(
-                    item["name"],
-                    item.get("description") or "",
-                    max_first_line=max_desc,
-                    include_deferred_catalog=include_catalog,
-                ),
-                "inputSchema": compact_input_schema(item.get("inputSchema")),
-            }
-            for item in manifest
-        ]
-
     for max_desc, include_cat in ((120, True), (60, True), (32, False), (0, False)):
-        candidate = _build(max_desc, include_cat)
-        encoded = json.dumps({"tools": candidate}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        if len(encoded) <= max_total_bytes or max_desc == 0:
+        candidate = _build_compact_entries(manifest, max_desc=max_desc, include_catalog=include_cat)
+        if _tools_list_response_bytes(candidate) <= max_total_bytes or max_desc == 0:
             return candidate
-    return _build(0, False)
+    return _build_compact_entries(manifest, max_desc=0, include_catalog=False)
 
 
 def format_tool_signature(item: dict[str, Any], hermes_name: str | None = None) -> str:
@@ -406,9 +566,12 @@ class HermesMCPServer:
         manifest: list[dict[str, Any]],
         mcp_to_hermes: dict[str, str],
         on_tool_call: Callable[[ParkedToolCall], None],
+        *,
+        max_tools_list_bytes: int = DEFAULT_MCP_TOOLS_LIST_MAX_BYTES,
     ) -> None:
         self.manifest = list(manifest)
-        self.compact_manifest = compact_tool_manifest(self.manifest)
+        self.compact_pages = paginate_tool_manifest(self.manifest, max_total_bytes=max_tools_list_bytes)
+        self.compact_manifest = [tool for page in self.compact_pages for tool in page]
         self.mcp_to_hermes = dict(mcp_to_hermes)
         self.instructions = format_tool_instructions(self.manifest, self.mcp_to_hermes)
         self._on_tool_call = on_tool_call
@@ -442,7 +605,7 @@ class HermesMCPServer:
                 return
 
             def _send_json(self, payload: dict[str, Any], status: int = 200) -> None:
-                raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                raw = _encode_json_bytes(payload)
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
@@ -538,11 +701,41 @@ class HermesMCPServer:
                     return
 
                 if method == "tools/list":
+                    params = msg.get("params")
+                    if params is None:
+                        params = {}
+                    elif not isinstance(params, dict):
+                        self._send_json(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": {"code": -32602, "message": "Invalid params: expected object"},
+                            }
+                        )
+                        return
+                    pages = owner.compact_pages or [[]]
+                    cursor = params.get("cursor")
+                    if cursor is None:
+                        page_idx = 0
+                    else:
+                        page_idx = _parse_tools_list_cursor(cursor, len(pages))
+                        if page_idx is None:
+                            self._send_json(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "error": {"code": -32602, "message": f"Invalid cursor: {cursor!r}"},
+                                }
+                            )
+                            return
+                    list_result: dict[str, Any] = {"tools": pages[page_idx]}
+                    if page_idx + 1 < len(pages):
+                        list_result["nextCursor"] = str(page_idx + 1)
                     self._send_json(
                         {
                             "jsonrpc": "2.0",
                             "id": req_id,
-                            "result": {"tools": owner.compact_manifest},
+                            "result": list_result,
                         }
                     )
                     return

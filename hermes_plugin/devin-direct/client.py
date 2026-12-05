@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import shlex
+import stat
 import sys
 import threading
 import time
@@ -32,7 +33,12 @@ try:
         build_tool_manifest,
         format_inline_tool_catalog,
     )
-    from .session import DevinSession, _classify_acp_error
+    from .session import (
+        KNOWN_NATIVE_TOOL_NAMES,
+        UNKNOWN_NATIVE_TOOL_LABEL,
+        DevinSession,
+        _classify_acp_error,
+    )
 except ImportError:
     from errors import (
         DevinCancelledError,
@@ -48,7 +54,12 @@ except ImportError:
         build_tool_manifest,
         format_inline_tool_catalog,
     )
-    from session import DevinSession, _classify_acp_error
+    from session import (
+        KNOWN_NATIVE_TOOL_NAMES,
+        UNKNOWN_NATIVE_TOOL_LABEL,
+        DevinSession,
+        _classify_acp_error,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +74,19 @@ DEFAULT_IDLE_TIMEOUT_SECONDS = 300.0
 DEFAULT_MAX_SESSIONS = 8
 
 _STATS_LOCK = threading.Lock()
+
+_KNOWN_NATIVE_TOOLS: frozenset[str] = KNOWN_NATIVE_TOOL_NAMES | frozenset({UNKNOWN_NATIVE_TOOL_LABEL})
+
+
+def _sanitize_called_tools(raw_tools: list[Any], allowed_tool_names: set[str] | frozenset[str]) -> list[str]:
+    """Defense-in-depth allowlist for ``called_tools`` in opt-in telemetry stats."""
+    sanitized: list[str] = []
+    for entry in raw_tools:
+        if isinstance(entry, str) and (entry in allowed_tool_names or entry in _KNOWN_NATIVE_TOOLS):
+            sanitized.append(entry)
+        else:
+            sanitized.append(UNKNOWN_NATIVE_TOOL_LABEL)
+    return sanitized
 
 
 def _prompt_blocks_bytes(prompt_blocks: list[dict[str, Any]]) -> int:
@@ -80,21 +104,103 @@ def _append_stats_record(record: dict[str, Any]) -> None:
         return
     try:
         path = os.path.expanduser(raw_path)
-        parent = os.path.dirname(path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
+        if not path or path.endswith("/") or (os.altsep and path.endswith(os.altsep)):
+            logger.debug("Refusing %s path with empty path or trailing separator", STATS_ENV_VAR)
+            return
+        parent, basename = os.path.split(path)
+        if not basename or basename in (".", ".."):
+            logger.debug("Refusing %s path with invalid basename", STATS_ENV_VAR)
+            return
         line = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         with _STATS_LOCK:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            if os.name == "nt":
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                try:
+                    view = memoryview(line)
+                    written = 0
+                    while written < len(line):
+                        n = os.write(fd, view[written:])
+                        if n <= 0:
+                            logger.debug("Aborting %s write after non-positive write count %d", STATS_ENV_VAR, n)
+                            return
+                        written += n
+                finally:
+                    os.close(fd)
+                return
+
+            parent_dir = parent or "."
+            if not os.path.lexists(parent_dir):
+                os.makedirs(parent_dir, mode=0o700, exist_ok=True)
+
+            dir_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            dir_fd: int | None = None
+            fd: int | None = None
             try:
-                if os.name != "nt" and hasattr(os, "fchmod"):
+                dir_fd = os.open(parent_dir, dir_flags)
+                dir_st = os.fstat(dir_fd)
+                euid = os.geteuid()
+                if not stat.S_ISDIR(dir_st.st_mode):
+                    logger.debug("Refusing %s: parent is not a directory", STATS_ENV_VAR)
+                    return
+                owner_ok = dir_st.st_uid == euid or dir_st.st_uid == 0
+                perm_ok = (dir_st.st_mode & 0o002) == 0 or bool(dir_st.st_mode & stat.S_ISVTX)
+                if not (owner_ok and perm_ok):
+                    logger.debug("Refusing %s: unsafe parent directory ownership or permissions", STATS_ENV_VAR)
+                    return
+
+                file_flags = (
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_APPEND
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0)
+                    | getattr(os, "O_CLOEXEC", 0)
+                )
+                fd = os.open(basename, file_flags, 0o600, dir_fd=dir_fd)
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    logger.debug("Refusing %s: target is not a regular file", STATS_ENV_VAR)
+                    return
+                if st.st_nlink != 1:
+                    logger.debug("Refusing %s: target has st_nlink=%d (expected 1)", STATS_ENV_VAR, st.st_nlink)
+                    return
+                if st.st_uid != euid:
+                    logger.debug("Refusing %s: target owner uid=%d != euid=%d", STATS_ENV_VAR, st.st_uid, euid)
+                    return
+
+                os.fchmod(fd, 0o600)
+                st_after = os.fstat(fd)
+                if stat.S_IMODE(st_after.st_mode) != 0o600:
+                    logger.debug("Refusing %s: failed to enforce 0600 permissions", STATS_ENV_VAR)
+                    return
+
+                view = memoryview(line)
+                written = 0
+                total = len(line)
+                while written < total:
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        logger.debug("Aborting %s write after non-positive write count %d", STATS_ENV_VAR, n)
+                        return
+                    written += n
+            finally:
+                if fd is not None:
                     try:
-                        os.fchmod(fd, 0o600)
+                        os.close(fd)
                     except OSError:
                         pass
-                os.write(fd, line)
-            finally:
-                os.close(fd)
+                if dir_fd is not None:
+                    try:
+                        os.close(dir_fd)
+                    except OSError:
+                        pass
     except Exception as exc:
         logger.debug("Failed writing %s record: %s", STATS_ENV_VAR, exc)
 
@@ -421,23 +527,113 @@ def _normalize_usage(raw_usage: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def _extract_base_stats_metadata(kwargs: dict[str, Any]) -> tuple[list[str], int, int]:
+    """Compute ``(tool_names, tools_json_bytes, system_prompt_chars)`` safely from request kwargs."""
+    tools = kwargs.get("tools")
+    tool_names: list[str] = []
+    try:
+        manifest, _h2m, mcp_to_hermes, _sig = build_tool_manifest(tools)
+        tool_names = [mcp_to_hermes.get(item["name"], item["name"]) for item in manifest]
+    except Exception:
+        tool_names = []
+
+    tools_json_bytes = 0
+    try:
+        tools_json_bytes = len(
+            json.dumps(tools if isinstance(tools, list) else [], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        )
+    except Exception:
+        tools_json_bytes = 0
+
+    system_prompt_chars = 0
+    try:
+        messages = kwargs.get("messages")
+        if isinstance(messages, list):
+            system_parts: list[str] = []
+            for msg in messages:
+                if not isinstance(msg, dict):
+                    continue
+                role = str(msg.get("role") or "").strip().lower()
+                if role in ("system", "developer"):
+                    text = _render_text(msg.get("content"))
+                    if text:
+                        system_parts.append(text)
+                else:
+                    break
+            system_prompt_chars = len("\n\n".join(system_parts))
+    except Exception:
+        system_prompt_chars = 0
+
+    return tool_names, tools_json_bytes, system_prompt_chars
+
+
 class _ActiveRequest:
-    """Tracks one in-flight ``create()`` call for cross-thread cancellation."""
+    """Tracks one in-flight ``create()`` call for cross-thread cancellation and idempotent finalization."""
 
     def __init__(self, client: DevinDirectClient) -> None:
         self.client = client
         self.cancelled = threading.Event()
         self.completed = False
+        self.finalized = False
         self.hermes_session_id: str | None = None
         self.session: DevinSession | None = None
+        self.keep_session = False
         self.stream: weakref.ref[Stream] | None = None
         self.lock = threading.Lock()
 
+        self._stats_initialized = False
+        self._stats_emitted = False
+        self._tool_names: list[str] = []
+        self._tools_json_bytes: int = 0
+        self._system_prompt_chars: int = 0
+        self._mcp_instructions_bytes: int = 0
+        self._native_calls_before: int = 0
+        self._called_tools: list[str] = []
+
+    def init_stats_from_kwargs(self, kwargs: dict[str, Any]) -> None:
+        with self.lock:
+            if self._stats_initialized:
+                return
+        tool_names, tools_json_bytes, system_prompt_chars = _extract_base_stats_metadata(kwargs)
+        with self.lock:
+            if self._stats_initialized:
+                return
+            self._tool_names = tool_names
+            self._tools_json_bytes = tools_json_bytes
+            self._system_prompt_chars = system_prompt_chars
+            self._stats_initialized = True
+
+    def set_stats_metadata(
+        self,
+        *,
+        tool_names: list[str],
+        tools_json_bytes: int,
+        system_prompt_chars: int,
+    ) -> None:
+        with self.lock:
+            self._tool_names = list(tool_names)
+            self._tools_json_bytes = tools_json_bytes
+            self._system_prompt_chars = system_prompt_chars
+            self._stats_initialized = True
+
+    def record_called_tools(self, names: list[str]) -> None:
+        with self.lock:
+            self._called_tools.extend(names)
+
     def attach(self, session: DevinSession) -> None:
+        mcp_server = getattr(session, "mcp_server", None)
+        mcp_instr_bytes = (
+            len(mcp_server.instructions.encode("utf-8"))
+            if mcp_server is not None and getattr(mcp_server, "instructions", None)
+            else 0
+        )
+        native_before = len(getattr(session, "native_tool_calls", ()))
         with self.lock:
             self.session = session
-            already_cancelled = self.cancelled.is_set()
-        if already_cancelled:
+            self._mcp_instructions_bytes = mcp_instr_bytes
+            self._native_calls_before = native_before
+            must_kill = self.cancelled.is_set() or self.finalized
+        if must_kill:
             self._kill_session(session)
 
     def _kill_session(self, session: DevinSession) -> None:
@@ -453,6 +649,77 @@ class _ActiveRequest:
             session = self.session
         if session is not None:
             self._kill_session(session)
+
+    def mark_completed(self, *, keep_session: bool) -> None:
+        with self.lock:
+            if not self.cancelled.is_set():
+                self.keep_session = keep_session
+            self.completed = True
+
+    def emit_stats(self) -> None:
+        with self.lock:
+            if self._stats_emitted:
+                return
+            self._stats_emitted = True
+            tool_names = list(self._tool_names)
+            tools_json_bytes = self._tools_json_bytes
+            system_prompt_chars = self._system_prompt_chars
+            mcp_instr_bytes = self._mcp_instructions_bytes
+            native_calls_before = self._native_calls_before
+            called_tools = list(self._called_tools)
+            session = self.session
+
+        if not os.getenv(STATS_ENV_VAR, "").strip():
+            return
+
+        initial_prompt_bytes = 0
+        new_native: list[str] = []
+        if session is not None:
+            mcp_server = getattr(session, "mcp_server", None)
+            if mcp_server is not None and getattr(mcp_server, "instructions", None):
+                mcp_instr_bytes = len(mcp_server.instructions.encode("utf-8"))
+            initial_prompt_bytes = int(getattr(session, "initial_prompt_bytes", 0) or 0)
+            try:
+                new_native = list(session.native_tool_calls[native_calls_before:])
+            except Exception:
+                new_native = []
+
+        sanitized_called = _sanitize_called_tools([*new_native, *called_tools], set(tool_names))
+        _append_stats_record(
+            {
+                "tool_count": len(tool_names),
+                "tool_names": tool_names,
+                "tools_json_bytes": tools_json_bytes,
+                "system_prompt_chars": system_prompt_chars,
+                "mcp_instructions_bytes": mcp_instr_bytes,
+                "initial_prompt_bytes": initial_prompt_bytes,
+                "called_tools": sanitized_called,
+            }
+        )
+
+    def finalize(self, *, keep_session: bool | None = None) -> None:
+        """Idempotently emit stats once, unregister request, and release/close any attached session."""
+        with self.lock:
+            if keep_session is not None and not self.cancelled.is_set():
+                self.keep_session = keep_session
+            if self.finalized:
+                return
+            self.finalized = True
+            session = self.session
+            should_keep = self.keep_session and not self.cancelled.is_set()
+
+        try:
+            self.emit_stats()
+        finally:
+            with self.client._lock:
+                self.client._requests.discard(self)
+                if session is not None:
+                    session.in_use = False
+                    session.last_used = time.monotonic()
+                    if not should_keep and session in self.client._sessions:
+                        self.client._sessions.remove(session)
+            if session is not None and not should_keep:
+                session.close()
 
 
 class Stream:
@@ -479,6 +746,7 @@ class Stream:
                 self._iterator.close()
             finally:
                 self._advancing.release()
+        self._request.finalize()
 
     def __enter__(self) -> Stream:
         return self
@@ -679,13 +947,16 @@ class DevinDirectClient:
 
     async def _acreate(self, **kwargs: Any) -> Any:
         request = self._register_request()
+        request.init_stats_from_kwargs(kwargs)
         try:
             result = await asyncio.to_thread(self._create, request, **kwargs)
             return AsyncStream(result) if kwargs.get("stream") else result
         except asyncio.CancelledError:
             request.cancel()
-            with self._lock:
-                self._requests.discard(request)
+            request.finalize()
+            raise
+        except BaseException:
+            request.finalize()
             raise
 
     def _register_request(self) -> _ActiveRequest:
@@ -696,7 +967,12 @@ class DevinDirectClient:
 
     def _create(self, request: _ActiveRequest | None = None, **kwargs: Any) -> Any:
         request = request or self._register_request()
-        stream = Stream(self._run_request(request, kwargs), request)
+        try:
+            request.init_stats_from_kwargs(kwargs)
+            stream = Stream(self._run_request(request, kwargs), request)
+        except BaseException:
+            request.finalize()
+            raise
         if kwargs.get("stream"):
             return stream
         try:
@@ -877,63 +1153,37 @@ class DevinDirectClient:
         )
 
     def _run_request(self, request: _ActiveRequest, kwargs: dict[str, Any]) -> Iterator[Object]:
-        model = str(kwargs.get("model") or "devin-direct").strip() or "devin-direct"
-        messages = kwargs.get("messages") or []
-        tools = kwargs.get("tools")
-        timeout = _effective_timeout(kwargs.get("timeout"), self.timeout)
-        hermes_session_id = kwargs.get("hermes_session_id")
-        if not isinstance(hermes_session_id, str) or not hermes_session_id.strip():
-            hermes_session_id = None
-        else:
-            hermes_session_id = hermes_session_id.strip()
-        request.hermes_session_id = hermes_session_id
-        hermes_auxiliary = bool(kwargs.get("hermes_auxiliary", False))
-        ephemeral = hermes_session_id is None or hermes_auxiliary
-
-        system_prompt, canonical_history, raw_history = extract_system_and_history(messages)
-        manifest, _hermes_to_mcp, mcp_to_hermes, tools_signature = build_tool_manifest(tools)
-        tool_names = [mcp_to_hermes.get(item["name"], item["name"]) for item in manifest]
-        try:
-            tools_json_bytes = len(
-                json.dumps(tools if isinstance(tools, list) else [], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            )
-        except (TypeError, ValueError):
-            tools_json_bytes = 0
-
-        session: DevinSession | None = None
         keep_session = False
-        called_tools: list[str] = []
-        native_calls_before = 0
-        stats_written = False
+        try:
+            model = str(kwargs.get("model") or "devin-direct").strip() or "devin-direct"
+            messages = kwargs.get("messages") or []
+            tools = kwargs.get("tools")
+            timeout = _effective_timeout(kwargs.get("timeout"), self.timeout)
+            hermes_session_id = kwargs.get("hermes_session_id")
+            if not isinstance(hermes_session_id, str) or not hermes_session_id.strip():
+                hermes_session_id = None
+            else:
+                hermes_session_id = hermes_session_id.strip()
+            request.hermes_session_id = hermes_session_id
+            hermes_auxiliary = bool(kwargs.get("hermes_auxiliary", False))
+            ephemeral = hermes_session_id is None or hermes_auxiliary
 
-        def _emit_stats() -> None:
-            nonlocal stats_written
-            if stats_written:
-                return
-            stats_written = True
-            if not os.getenv(STATS_ENV_VAR, "").strip():
-                return
-            mcp_instr_bytes = 0
-            initial_prompt_bytes = 0
-            new_native: list[str] = []
-            if session is not None:
-                if session.mcp_server is not None and session.mcp_server.instructions:
-                    mcp_instr_bytes = len(session.mcp_server.instructions.encode("utf-8"))
-                initial_prompt_bytes = int(getattr(session, "initial_prompt_bytes", 0) or 0)
-                new_native = list(session.native_tool_calls[native_calls_before:])
-            _append_stats_record(
-                {
-                    "tool_count": len(tool_names),
-                    "tool_names": tool_names,
-                    "tools_json_bytes": tools_json_bytes,
-                    "system_prompt_chars": len(system_prompt),
-                    "mcp_instructions_bytes": mcp_instr_bytes,
-                    "initial_prompt_bytes": initial_prompt_bytes,
-                    "called_tools": [*new_native, *called_tools],
-                }
+            system_prompt, canonical_history, raw_history = extract_system_and_history(messages)
+            manifest, _hermes_to_mcp, mcp_to_hermes, tools_signature = build_tool_manifest(tools)
+            tool_names = [mcp_to_hermes.get(item["name"], item["name"]) for item in manifest]
+            try:
+                tools_json_bytes = len(
+                    json.dumps(tools if isinstance(tools, list) else [], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                )
+            except (TypeError, ValueError):
+                tools_json_bytes = 0
+
+            request.set_stats_metadata(
+                tool_names=tool_names,
+                tools_json_bytes=tools_json_bytes,
+                system_prompt_chars=len(system_prompt),
             )
 
-        try:
             session, mode, delta_canon, delta_raw = self._acquire_session(
                 model=model,
                 system_prompt=system_prompt,
@@ -947,7 +1197,6 @@ class DevinDirectClient:
                 timeout=timeout,
                 request=request,
             )
-            native_calls_before = len(session.native_tool_calls)
 
             deadline = time.monotonic() + timeout
             chunk_id = f"chatcmpl-devin-{uuid.uuid4().hex[:12]}"
@@ -1024,7 +1273,7 @@ class DevinDirectClient:
                             meta = upd.get("_meta") if isinstance(upd.get("_meta"), dict) else {}
                             latest_usage = {**upd, **meta}
                     tool_calls = [call.to_openai_tool_call() for call in batch]
-                    called_tools.extend(tc["function"]["name"] for tc in tool_calls)
+                    request.record_called_tools([tc["function"]["name"] for tc in tool_calls])
                     full_text = "".join(text_parts)
                     full_reasoning = "".join(reasoning_parts) or None
 
@@ -1070,8 +1319,8 @@ class DevinDirectClient:
                     )
                     final_chunk._response = response
                     keep_session = not ephemeral
-                    request.completed = True
-                    _emit_stats()
+                    request.mark_completed(keep_session=keep_session)
+                    request.emit_stats()
                     yield final_chunk
                     return
 
@@ -1122,8 +1371,8 @@ class DevinDirectClient:
                     )
                     final_chunk._response = response
                     keep_session = not ephemeral
-                    request.completed = True
-                    _emit_stats()
+                    request.mark_completed(keep_session=keep_session)
+                    request.emit_stats()
                     yield final_chunk
                     return
 
@@ -1132,14 +1381,4 @@ class DevinDirectClient:
                         raise DevinCancelledError("Devin request cancelled.", status_code=499)
                     raise session._eof_error("session/prompt")
         finally:
-            _emit_stats()
-            with self._lock:
-                self._requests.discard(request)
-                if session is not None:
-                    session.in_use = False
-                    session.last_used = time.monotonic()
-                    if not keep_session or request.cancelled.is_set():
-                        if session in self._sessions:
-                            self._sessions.remove(session)
-            if session is not None and (not keep_session or request.cancelled.is_set()):
-                session.close()
+            request.finalize(keep_session=keep_session)

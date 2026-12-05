@@ -94,6 +94,38 @@ MCP_LIST_TOOL = "mcp_list_tools"
 MCP_CALL_TOOL = "mcp_call_tool"
 MCP_BRIDGE_TOOLS: tuple[str, ...] = (MCP_CALL_TOOL, MCP_LIST_TOOL)
 
+UNKNOWN_NATIVE_TOOL_LABEL = "unknown_native_tool"
+
+# Allowlist of recognized Devin / ACP native tool identifiers that may be recorded in
+# ``native_tool_calls`` / stats telemetry. Any unrecognized or free-form label (such as a
+# human-readable ``title``) is mapped to ``UNKNOWN_NATIVE_TOOL_LABEL`` so private content
+# can never leak into stats files.
+KNOWN_NATIVE_TOOL_NAMES: frozenset[str] = (
+    frozenset(BUILTIN_DISABLED_TOOLS)
+    | frozenset(MCP_BRIDGE_TOOLS)
+    | frozenset(
+        {
+            "shell",
+            "bash",
+            "str_replace_editor",
+            "find",
+            "ls",
+            "web_fetch",
+            "fetch_url",
+            "fs/read_text_file",
+            "fs/write_text_file",
+            "fs/list_directory",
+            "terminal",
+            "terminal/create",
+            "terminal/output",
+            "terminal/kill",
+            "terminal/wait_for_exit",
+            "terminal/release",
+            "ask_user",
+        }
+    )
+)
+
 BUILTIN_DENY_RULES: tuple[str, ...] = (
     "Exec(*)",
     "Read(**)",
@@ -281,6 +313,44 @@ def _is_hermes_permission_request(
         called = str(raw_input.get("tool_name") or raw_input.get("name") or "").strip()
         return called in registered_mcp_tools or called in registered_full_names
     return False
+
+
+def sanitize_observed_tool_name(
+    *,
+    inference_name: str = "",
+    title: str = "",
+    raw_input: dict[str, Any] | None = None,
+    registered_mcp_tools: frozenset[str] | set[str] | dict[str, Any] | None = None,
+) -> str | None:
+    """Classify an observed ACP ``tool_call`` update into a safe native tool label, or ``None``.
+
+    Returns ``None`` when neither name is present or when the update matches a registered
+    Hermes MCP tool (requiring exact matches; never trusting prefixes). Otherwise returns the
+    identifier only if it is in ``KNOWN_NATIVE_TOOL_NAMES``, falling back to
+    ``UNKNOWN_NATIVE_TOOL_LABEL`` so free-form display titles never enter ``native_tool_calls``.
+    """
+    clean_inference = str(inference_name or "").strip()
+    clean_title = str(title or "").strip()
+    if not clean_inference and not clean_title:
+        return None
+
+    candidate = clean_inference or clean_title
+    raw = raw_input if isinstance(raw_input, dict) else {}
+    registered = set(registered_mcp_tools or ())
+    registered_full_names = {f"{MCP_TOOL_PREFIX}{name}" for name in registered}
+
+    if candidate in registered_full_names:
+        return None
+    if candidate == MCP_LIST_TOOL and raw.get("server_name") == MCP_SERVER_NAME:
+        return None
+    if candidate == MCP_CALL_TOOL and raw.get("server_name") == MCP_SERVER_NAME:
+        called = str(raw.get("tool_name") or raw.get("name") or "").strip()
+        if called in registered or called in registered_full_names:
+            return None
+
+    if candidate in KNOWN_NATIVE_TOOL_NAMES:
+        return candidate
+    return UNKNOWN_NATIVE_TOOL_LABEL
 
 
 def _pick_permission_option(options: Any, *, allow: bool) -> str | None:
@@ -477,7 +547,7 @@ class DevinSession:
         self._stdout_thread.start()
         self._stderr_thread.start()
 
-        deadline = time.monotonic() + max(startup_timeout, 1.0)
+        deadline = time.monotonic() + max(float(startup_timeout), 0.05)
         t_init = time.monotonic()
         self._rpc_sync(
             "initialize",
@@ -506,13 +576,35 @@ class DevinSession:
         if clean_model and clean_model != self.placeholder_model:
             self._maybe_select_model(session_result, clean_model, deadline=deadline)
 
-        # Wait briefly if the parallel mcp_config.json handshake has not finished yet so
-        # Turn 1 is guaranteed to see the full tool catalog in initialize.result.instructions.
+        # Wait up to the remaining startup deadline for the loopback MCP handshake so
+        # Turn 1 is guaranteed to see the full tool catalog and fail cleanly if handshake stalls.
         mcp_wait_seconds = 0.0
         if self.mcp_server is not None:
             t_wait = time.monotonic()
-            remaining_wait = max(0.0, min(1.5, deadline - t_wait))
-            self.mcp_server.wait_for_handshake(timeout=remaining_wait)
+            while not self.mcp_server.wait_for_handshake(timeout=0.0):
+                if self._closed.is_set():
+                    raise DevinCancelledError(
+                        "Devin request cancelled while waiting for Hermes MCP server handshake.",
+                        status_code=499,
+                    )
+                if not self.alive():
+                    if self._stderr_thread is not None:
+                        self._stderr_thread.join(timeout=0.5)
+                    rc = self.process.returncode if self.process is not None else None
+                    snippet = self._stderr_snippet()
+                    raise DevinProcessError(
+                        f"Hermes MCP server handshake failed because Devin exited early (exit={rc}){snippet}.",
+                        status_code=502,
+                    )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise DevinTimeoutError(
+                        f"Hermes MCP server handshake did not complete within startup timeout ({startup_timeout:g}s).",
+                        status_code=504,
+                    )
+                step = min(0.05, remaining)
+                if self.mcp_server.wait_for_handshake(timeout=step):
+                    break
             mcp_wait_seconds = time.monotonic() - t_wait
 
         self.startup_timings = {
@@ -659,20 +751,15 @@ class DevinSession:
         if update.get("sessionUpdate") != "tool_call":
             return
         meta = update.get("_meta") if isinstance(update.get("_meta"), dict) else {}
-        tool_name = str(meta.get("cognition.ai/inferenceToolName") or update.get("title") or "")
         raw_input = update.get("rawInput") if isinstance(update.get("rawInput"), dict) else {}
-        if not tool_name:
-            return
-        registered_full_names = {f"{MCP_TOOL_PREFIX}{name}" for name in self.mcp_to_hermes}
-        if tool_name in registered_full_names:
-            return
-        if tool_name == "mcp_list_tools" and raw_input.get("server_name") == MCP_SERVER_NAME:
-            return
-        if tool_name == "mcp_call_tool" and raw_input.get("server_name") == MCP_SERVER_NAME:
-            called = str(raw_input.get("tool_name") or raw_input.get("name") or "").strip()
-            if called in self.mcp_to_hermes or called in registered_full_names:
-                return
-        self.native_tool_calls.append(tool_name)
+        observed = sanitize_observed_tool_name(
+            inference_name=str(meta.get("cognition.ai/inferenceToolName") or ""),
+            title=str(update.get("title") or ""),
+            raw_input=raw_input,
+            registered_mcp_tools=self.mcp_to_hermes,
+        )
+        if observed is not None:
+            self.native_tool_calls.append(observed)
 
     def _handle_server_request(self, msg_id: Any, method: str, params: dict[str, Any]) -> None:
         if method == "session/request_permission":
