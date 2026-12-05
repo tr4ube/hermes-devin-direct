@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import http.server
 import json
@@ -19,7 +20,9 @@ MCP_TOOL_PREFIX = f"mcp__{MCP_SERVER_NAME}__"
 DEFERRED_BRIDGE_TOOL_NAMES: frozenset[str] = frozenset({"tool_search", "tool_describe", "tool_call"})
 _VALID_TOOL_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_ALIAS_CHARS = re.compile(r"[^A-Za-z0-9_-]")
-_BANNED_TOP_LEVEL = ("oneOf", "allOf", "anyOf")
+_NULLABLE_UNION_KEYS = ("anyOf", "oneOf")
+_NULLABLE_UNION_META_KEYS: frozenset[str] = frozenset({"title", "description", "default", "examples"})
+_PURE_NULL_BRANCH_KEYS: frozenset[str] = frozenset({"type", "title", "description", "$comment"})
 _PROSE_SCHEMA_KEYS: frozenset[str] = frozenset({"description", "title", "$comment", "examples"})
 _SCHEMA_MAP_KEYS: frozenset[str] = frozenset(
     {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"}
@@ -42,6 +45,12 @@ _SUBSCHEMA_KEYS: frozenset[str] = frozenset(
 )
 DEFAULT_MCP_TOOLS_LIST_MAX_BYTES = 7500
 _TOOLS_LIST_ID_PLACEHOLDER = "0" * 36  # UUID-sized headroom for JSON-RPC request id
+_TOOLS_LIST_BUDGET_ERROR_MESSAGE = "tools/list response exceeds maximum wire byte budget"
+_MAX_PAGES_CACHE_ENTRIES = 64
+
+
+class ToolManifestBudgetError(ValueError):
+    """Raised when a ``tools/list`` response cannot fit within ``max_total_bytes``."""
 
 
 def _encode_json_bytes(payload: Any) -> bytes:
@@ -49,20 +58,99 @@ def _encode_json_bytes(payload: Any) -> bytes:
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
+_DEFAULT_TOOLS_LIST_ID_BYTES = len(_encode_json_bytes(_TOOLS_LIST_ID_PLACEHOLDER))
+
+
+def _is_pure_null_branch(branch: Any) -> bool:
+    return (
+        isinstance(branch, dict)
+        and branch.get("type") == "null"
+        and set(branch.keys()) <= _PURE_NULL_BRANCH_KEYS
+    )
+
+
+def _strip_safe_nullable_unions(node: Any, *, is_root: bool = True) -> Any:
+    """Collapse pure nested ``anyOf``/``oneOf`` nullable unions without dropping constraints.
+
+    Only collapses non-root union nodes that contain at least one pure ``{"type": "null"}``
+    branch, exactly one non-null dict branch, and no sibling validation keywords beyond prose/
+    default metadata. Never touches root combinators, boolean branches, sibling constraints, or
+    literal data keywords (``const``, ``default``, ``enum``, ``examples``).
+    """
+    if not isinstance(node, dict):
+        return copy.deepcopy(node)
+
+    out: dict[str, Any] = {}
+    for key, value in node.items():
+        if key in _SCHEMA_MAP_KEYS:
+            if isinstance(value, dict):
+                out[key] = {
+                    str(sub_key): _strip_safe_nullable_unions(sub_val, is_root=False)
+                    for sub_key, sub_val in value.items()
+                }
+            else:
+                out[key] = copy.deepcopy(value)
+        elif key == "dependencies":
+            if isinstance(value, dict):
+                out[key] = {
+                    str(sub_key): (
+                        _strip_safe_nullable_unions(sub_val, is_root=False)
+                        if isinstance(sub_val, dict)
+                        else copy.deepcopy(sub_val)
+                    )
+                    for sub_key, sub_val in value.items()
+                }
+            else:
+                out[key] = copy.deepcopy(value)
+        elif key == "items":
+            if isinstance(value, dict):
+                out[key] = _strip_safe_nullable_unions(value, is_root=False)
+            elif isinstance(value, list):
+                out[key] = [_strip_safe_nullable_unions(item, is_root=False) for item in value]
+            else:
+                out[key] = copy.deepcopy(value)
+        elif key in _SCHEMA_LIST_KEYS:
+            if isinstance(value, list):
+                out[key] = [_strip_safe_nullable_unions(item, is_root=False) for item in value]
+            else:
+                out[key] = copy.deepcopy(value)
+        elif key in _SUBSCHEMA_KEYS:
+            if isinstance(value, dict):
+                out[key] = _strip_safe_nullable_unions(value, is_root=False)
+            else:
+                out[key] = copy.deepcopy(value)
+        else:
+            out[key] = copy.deepcopy(value)
+
+    if not is_root:
+        for union_key in _NULLABLE_UNION_KEYS:
+            variants = out.get(union_key)
+            if not isinstance(variants, list):
+                continue
+            if not (set(out.keys()) <= (_NULLABLE_UNION_META_KEYS | {union_key})):
+                continue
+            non_null = [item for item in variants if not _is_pure_null_branch(item)]
+            if len(non_null) == 1 and len(non_null) != len(variants) and isinstance(non_null[0], dict):
+                replacement = dict(non_null[0])
+                for meta_key in _NULLABLE_UNION_META_KEYS:
+                    if meta_key in out and meta_key not in replacement and not (
+                        meta_key == "default" and "$ref" in replacement
+                    ):
+                        replacement[meta_key] = out[meta_key]
+                return replacement
+    return out
+
+
 def normalize_input_schema(schema: Any) -> dict[str, Any]:
-    """Produce a JSON Schema object safe for Devin's MCP client and upstream models."""
+    """Produce an object-root JSON Schema for Devin's MCP client while preserving constraints."""
+    if schema is False:
+        return {"type": "object", "properties": {}, "not": {}}
+    if schema is True:
+        return {"type": "object", "properties": {}, "additionalProperties": True}
     if not isinstance(schema, dict):
         return {"type": "object", "properties": {}}
-    normalized = dict(schema)
-    try:
-        from tools.schema_sanitizer import strip_nullable_unions
-
-        normalized = strip_nullable_unions(normalized, keep_nullable_hint=False)
-    except Exception:
-        pass
-    if any(key in normalized for key in _BANNED_TOP_LEVEL):
-        normalized = {k: v for k, v in normalized.items() if k not in _BANNED_TOP_LEVEL}
-        normalized.setdefault("type", "object")
+    normalized = _strip_safe_nullable_unions(schema, is_root=True)
+    normalized.setdefault("type", "object")
     if normalized.get("type") == "object" and not isinstance(normalized.get("properties"), dict):
         normalized = {**normalized, "properties": {}}
     return normalized
@@ -128,7 +216,13 @@ def compact_input_schema(schema: Any, *, is_root: bool = True) -> dict[str, Any]
     if not isinstance(schema, dict):
         if not is_root and isinstance(schema, bool):
             return schema
-        return {"type": "object", "properties": {}} if is_root else {}
+        if is_root:
+            if schema is False:
+                return {"type": "object", "properties": {}, "not": {}}
+            if schema is True:
+                return {"type": "object", "properties": {}, "additionalProperties": True}
+            return {"type": "object", "properties": {}}
+        return {}
 
     out: dict[str, Any] = {}
     for key, value in schema.items():
@@ -315,39 +409,81 @@ def _build_compact_entries(
 
 
 def _parse_tools_list_cursor(cursor: Any, page_count: int) -> int | None:
-    if not isinstance(cursor, str) or not cursor or not (cursor.isascii() and cursor.isdigit()):
+    if page_count <= 0:
+        return None
+    if not isinstance(cursor, str) or not cursor:
+        return None
+    max_len = len(str(page_count - 1))
+    if len(cursor) > max_len:
+        return None
+    if len(cursor) > 1 and cursor[0] == "0":
+        return None
+    if not (cursor.isascii() and cursor.isdigit()):
         return None
     idx = int(cursor)
-    if str(idx) != cursor or idx < 0 or idx >= page_count:
+    if idx < 0 or idx >= page_count:
         return None
     return idx
+
+
+def _build_bounded_error_payload(
+    req_id: Any,
+    *,
+    code: int,
+    message: str,
+    max_bytes: int,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {"code": code, "message": message},
+    }
+    if len(_encode_json_bytes(payload)) <= max_bytes:
+        return payload
+    fallback: dict[str, Any] = {
+        "jsonrpc": "2.0",
+        "id": None,
+        "error": {"code": code, "message": message},
+    }
+    if len(_encode_json_bytes(fallback)) <= max_bytes:
+        return fallback
+    return {
+        "jsonrpc": "2.0",
+        "id": None,
+        "error": {"code": code, "message": "Budget exceeded"},
+    }
 
 
 def paginate_tool_manifest(
     manifest: list[dict[str, Any]],
     *,
     max_total_bytes: int = DEFAULT_MCP_TOOLS_LIST_MAX_BYTES,
+    request_id: Any = _TOOLS_LIST_ID_PLACEHOLDER,
 ) -> list[list[dict[str, Any]]]:
     """Compact and paginate a ``tools/list`` manifest so every page stays within ``max_total_bytes``.
 
     Progressively trims prose descriptions while preserving every tool's contract-preserving
     ``inputSchema``. When the full manifest still exceeds ``max_total_bytes``, splits it into
     sequential pages so every page's serialized JSON-RPC ``tools/list`` response (including
-    ``nextCursor`` on non-final pages and request ``id`` headroom) fits within ``max_total_bytes``
-    without dropping any tools. An oversized single tool occupies its own page so pagination
-    always makes forward progress.
+    ``nextCursor`` on non-final pages and the actual ``request_id``) strictly fits within
+    ``max_total_bytes`` without dropping any tools. Raises :class:`ToolManifestBudgetError` if
+    even the empty response envelope or any single tool alone exceeds ``max_total_bytes``.
     """
+    empty_no_cursor = _tools_list_response_bytes([], request_id=request_id)
+    if empty_no_cursor > max_total_bytes:
+        raise ToolManifestBudgetError(
+            f"tools/list response envelope ({empty_no_cursor} bytes) exceeds max_total_bytes ({max_total_bytes})"
+        )
     if not manifest:
         return []
 
     candidate: list[dict[str, Any]] = []
     for max_desc, include_cat in ((120, True), (60, True), (32, False), (0, False)):
         candidate = _build_compact_entries(manifest, max_desc=max_desc, include_catalog=include_cat)
-        if _tools_list_response_bytes(candidate) <= max_total_bytes:
+        if _tools_list_response_bytes(candidate, request_id=request_id) <= max_total_bytes:
             return [candidate]
 
     item_sizes = [len(_encode_json_bytes(entry)) for entry in candidate]
-    empty_no_cursor = _tools_list_response_bytes([])
     total = len(candidate)
     suffix_sizes = [0] * (total + 1)
     for i in range(total - 1, -1, -1):
@@ -363,9 +499,15 @@ def paginate_tool_manifest(
             break
 
         next_cursor = str(len(pages) + 1)
-        base_with_cursor = _tools_list_response_bytes([], next_cursor=next_cursor)
+        base_with_cursor = _tools_list_response_bytes([], next_cursor=next_cursor, request_id=request_id)
+        first_size = base_with_cursor + item_sizes[idx]
+        if first_size > max_total_bytes:
+            raise ToolManifestBudgetError(
+                f"Tool {candidate[idx]['name']!r} requires {first_size} bytes "
+                f"(exceeds max_total_bytes={max_total_bytes})"
+            )
         page: list[dict[str, Any]] = [candidate[idx]]
-        page_bytes = base_with_cursor + item_sizes[idx]
+        page_bytes = first_size
         idx += 1
         while idx < total:
             next_size = page_bytes + 1 + item_sizes[idx]
@@ -383,6 +525,7 @@ def compact_tool_manifest(
     manifest: list[dict[str, Any]],
     *,
     max_total_bytes: int = DEFAULT_MCP_TOOLS_LIST_MAX_BYTES,
+    request_id: Any = _TOOLS_LIST_ID_PLACEHOLDER,
 ) -> list[dict[str, Any]]:
     """Produce a compact ``tools/list`` manifest that stays below Devin's tool-output truncation cap.
 
@@ -395,7 +538,7 @@ def compact_tool_manifest(
 
     for max_desc, include_cat in ((120, True), (60, True), (32, False), (0, False)):
         candidate = _build_compact_entries(manifest, max_desc=max_desc, include_catalog=include_cat)
-        if _tools_list_response_bytes(candidate) <= max_total_bytes or max_desc == 0:
+        if _tools_list_response_bytes(candidate, request_id=request_id) <= max_total_bytes or max_desc == 0:
             return candidate
     return _build_compact_entries(manifest, max_desc=0, include_catalog=False)
 
@@ -570,8 +713,21 @@ class HermesMCPServer:
         max_tools_list_bytes: int = DEFAULT_MCP_TOOLS_LIST_MAX_BYTES,
     ) -> None:
         self.manifest = list(manifest)
-        self.compact_pages = paginate_tool_manifest(self.manifest, max_total_bytes=max_tools_list_bytes)
-        self.compact_manifest = [tool for page in self.compact_pages for tool in page]
+        self._max_tools_list_bytes = max_tools_list_bytes
+        self._pages_cache: dict[int, list[list[dict[str, Any]]]] = {}
+        self._default_pages: list[list[dict[str, Any]]] | None = None
+        try:
+            self._default_pages = paginate_tool_manifest(
+                self.manifest, max_total_bytes=max_tools_list_bytes
+            )
+            self.compact_pages = self._default_pages
+            self.compact_manifest = [tool for page in self.compact_pages for tool in page]
+        except ToolManifestBudgetError:
+            self._default_pages = None
+            self.compact_pages = []
+            self.compact_manifest = compact_tool_manifest(
+                self.manifest, max_total_bytes=max_tools_list_bytes
+            )
         self.mcp_to_hermes = dict(mcp_to_hermes)
         self.instructions = format_tool_instructions(self.manifest, self.mcp_to_hermes)
         self._on_tool_call = on_tool_call
@@ -594,6 +750,25 @@ class HermesMCPServer:
             name=f"devin-direct-mcp-{self.port}",
         )
         self._thread.start()
+
+    def _get_tools_list_pages(self, req_id: Any) -> list[list[dict[str, Any]]]:
+        req_id_bytes = len(_encode_json_bytes(req_id))
+        with self._lock:
+            if req_id_bytes <= _DEFAULT_TOOLS_LIST_ID_BYTES and self._default_pages is not None:
+                return self._default_pages
+            cached = self._pages_cache.get(req_id_bytes)
+            if cached is not None:
+                return cached
+        pages = paginate_tool_manifest(
+            self.manifest,
+            max_total_bytes=self._max_tools_list_bytes,
+            request_id=req_id,
+        )
+        with self._lock:
+            if len(self._pages_cache) >= _MAX_PAGES_CACHE_ENTRIES:
+                self._pages_cache.clear()
+            self._pages_cache[req_id_bytes] = pages
+        return pages
 
     def _start_server(self) -> _ThreadingHTTPServer:
         owner = self
@@ -706,14 +881,26 @@ class HermesMCPServer:
                         params = {}
                     elif not isinstance(params, dict):
                         self._send_json(
-                            {
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "error": {"code": -32602, "message": "Invalid params: expected object"},
-                            }
+                            _build_bounded_error_payload(
+                                req_id,
+                                code=-32602,
+                                message="Invalid params: expected object",
+                                max_bytes=owner._max_tools_list_bytes,
+                            )
                         )
                         return
-                    pages = owner.compact_pages or [[]]
+                    try:
+                        pages = owner._get_tools_list_pages(req_id) or [[]]
+                    except ToolManifestBudgetError:
+                        self._send_json(
+                            _build_bounded_error_payload(
+                                req_id,
+                                code=-32000,
+                                message=_TOOLS_LIST_BUDGET_ERROR_MESSAGE,
+                                max_bytes=owner._max_tools_list_bytes,
+                            )
+                        )
+                        return
                     cursor = params.get("cursor")
                     if cursor is None:
                         page_idx = 0
@@ -721,23 +908,33 @@ class HermesMCPServer:
                         page_idx = _parse_tools_list_cursor(cursor, len(pages))
                         if page_idx is None:
                             self._send_json(
-                                {
-                                    "jsonrpc": "2.0",
-                                    "id": req_id,
-                                    "error": {"code": -32602, "message": f"Invalid cursor: {cursor!r}"},
-                                }
+                                _build_bounded_error_payload(
+                                    req_id,
+                                    code=-32602,
+                                    message="Invalid cursor",
+                                    max_bytes=owner._max_tools_list_bytes,
+                                )
                             )
                             return
                     list_result: dict[str, Any] = {"tools": pages[page_idx]}
                     if page_idx + 1 < len(pages):
                         list_result["nextCursor"] = str(page_idx + 1)
-                    self._send_json(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "result": list_result,
-                        }
-                    )
+                    response_payload = {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": list_result,
+                    }
+                    if len(_encode_json_bytes(response_payload)) > owner._max_tools_list_bytes:
+                        self._send_json(
+                            _build_bounded_error_payload(
+                                req_id,
+                                code=-32000,
+                                message=_TOOLS_LIST_BUDGET_ERROR_MESSAGE,
+                                max_bytes=owner._max_tools_list_bytes,
+                            )
+                        )
+                        return
+                    self._send_json(response_payload)
                     return
 
                 if method == "tools/call":

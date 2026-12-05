@@ -329,33 +329,36 @@ def _synthetic_large_catalog_scope(registry: Any, *, enabled: bool) -> Iterator[
             pass
 
 
-def _find_real_devin_credentials() -> Path | None:
-    """Locate Devin's existing credentials.toml without reading or copying its contents."""
-    candidates: list[Path] = []
-    xdg_data = (os.environ.get("XDG_DATA_HOME") or "").strip()
-    if xdg_data:
-        candidates.append(Path(xdg_data) / "devin" / "credentials.toml")
-    real_home = Path.home()
-    candidates.append(real_home / ".local" / "share" / "devin" / "credentials.toml")
-    candidates.append(real_home / "Library" / "Application Support" / "devin" / "credentials.toml")
-    for candidate in candidates:
-        try:
-            if candidate.is_file():
-                return candidate
-        except OSError:
-            continue
-    return None
+def _watched_user_devin_dirs() -> list[Path]:
+    """Return deduplicated user Devin config/data directories to monitor for unintended writes."""
+    home = Path.home()
+    candidates: list[Path] = [
+        home / ".config" / "devin",
+        home / ".local" / "share" / "devin",
+        home / "Library" / "Application Support" / "devin",
+    ]
+    for env_var in ("XDG_CONFIG_HOME", "XDG_DATA_HOME"):
+        raw = (os.environ.get(env_var) or "").strip()
+        if raw:
+            candidates.append(Path(raw).expanduser() / "devin")
+
+    deduped: list[Path] = []
+    seen: set[str] = set()
+    for path in candidates:
+        key = os.path.normpath(str(path))
+        if key not in seen:
+            seen.add(key)
+            deduped.append(path)
+    return deduped
 
 
 @contextmanager
 def _isolated_devin_probe_env(probe_root: Path) -> Iterator[None]:
     """Isolate ``profile.setup_status()`` (``devin auth status``) from user Devin directories.
 
-    Redirects ``HOME`` and ``XDG_*`` directories into ``probe_root`` and symlinks an existing
-    ``credentials.toml`` (without reading or copying it) so ``devin auth status`` reports
-    real auth state without writing to ``~/.config/devin`` or ``~/.local/share/devin``.
+    Redirects ``HOME`` and ``XDG_*`` directories into ``probe_root`` without reading,
+    copying, or symlinking any real user Devin credentials or config files.
     """
-    real_creds = _find_real_devin_credentials()
     home_dir = probe_root / "home"
     xdg_cfg = probe_root / "xdg_config"
     xdg_data = probe_root / "xdg_data"
@@ -376,14 +379,6 @@ def _isolated_devin_probe_env(probe_root: Path) -> Iterator[None]:
         except OSError:
             pass
 
-    if real_creds is not None:
-        for link_target in (xdg_data / "devin" / "credentials.toml", home_data_devin / "credentials.toml"):
-            try:
-                if not link_target.exists() and not link_target.is_symlink():
-                    os.symlink(real_creds, link_target)
-            except OSError:
-                pass
-
     overrides = {
         "HOME": str(home_dir),
         "XDG_CONFIG_HOME": str(xdg_cfg),
@@ -401,6 +396,25 @@ def _isolated_devin_probe_env(probe_root: Path) -> Iterator[None]:
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = prev
+
+
+def _probe_setup_status(
+    profile: Any,
+    probe_root: Path,
+    *,
+    allow_auth_probe: bool = False,
+) -> dict[str, Any]:
+    """Optionally run ``profile.setup_status()`` inside ``_isolated_devin_probe_env``.
+
+    Skipped by default so isolated smoke runs never touch or symlink user credentials.
+    """
+    if not allow_auth_probe:
+        return {
+            "skipped": True,
+            "reason": "Skipped authenticated devin auth status probe to preserve strict read-only isolation of user credentials",
+        }
+    with _isolated_devin_probe_env(probe_root):
+        return profile.setup_status()
 
 
 def _build_realistic_hermes_context(
@@ -791,8 +805,8 @@ def _validate_stats_telemetry(
             continue
         try:
             row = json.loads(line)
-        except ValueError as exc:
-            invalid_reasons.append(f"line {line_no}: invalid JSON ({exc})")
+        except ValueError:
+            invalid_reasons.append(f"line {line_no}: invalid JSON")
             continue
         parsed_rows.append(row)
         if not isinstance(row, dict):
@@ -800,9 +814,11 @@ def _validate_stats_telemetry(
             continue
         row_keys = set(row.keys())
         if row_keys != STATS_ALLOWED_KEYS:
-            extra = sorted(row_keys - STATS_ALLOWED_KEYS)
+            extra = row_keys - STATS_ALLOWED_KEYS
             missing = sorted(STATS_ALLOWED_KEYS - row_keys)
-            invalid_reasons.append(f"line {line_no}: key mismatch extra={extra} missing={missing}")
+            invalid_reasons.append(
+                f"line {line_no}: key mismatch (extra_count={len(extra)}, missing={missing})"
+            )
             continue
         for int_key in (
             "tool_count",
@@ -815,9 +831,7 @@ def _validate_stats_telemetry(
             if not isinstance(val, int) or isinstance(val, bool) or val < 0:
                 invalid_reasons.append(f"line {line_no}: {int_key} must be a non-negative int")
         if row.get("tool_count") != expected_tool_count:
-            invalid_reasons.append(
-                f"line {line_no}: tool_count={row.get('tool_count')} != expected {expected_tool_count}"
-            )
+            invalid_reasons.append(f"line {line_no}: tool_count mismatch (expected {expected_tool_count})")
         row_tool_names = row.get("tool_names")
         if (
             not isinstance(row_tool_names, list)
@@ -848,7 +862,7 @@ def _validate_stats_telemetry(
         "all_rows_valid": all_rows_valid,
         "invalid_row_reasons": invalid_reasons,
         "no_body_text_leaked": no_body_text_leaked,
-        "sample_first_record": parsed_rows[0] if parsed_rows else None,
+        "sample_first_record": parsed_rows[0] if (all_rows_valid and no_body_text_leaked and parsed_rows) else None,
     }
 
 
@@ -897,12 +911,14 @@ def _evaluate_hermes_smoke_ok(report: dict[str, Any]) -> bool:
     )
 
 
-def run_hermes_mode(output_path: Path, *, catalog: str = "default") -> int:
+def run_hermes_mode(
+    output_path: Path,
+    *,
+    catalog: str = "default",
+    allow_auth_probe: bool = False,
+) -> int:
     """Run realistic Hermes smoke (full ``model_tools`` + ``build_system_prompt``) on ``swe-2-1-medium``."""
-    watched_dirs = [
-        Path.home() / ".config" / "devin",
-        Path.home() / ".local" / "share" / "devin",
-    ]
+    watched_dirs = _watched_user_devin_dirs()
     before_snapshot = _snapshot_dir_files(watched_dirs)
 
     spawned_pids: set[int] = set()
@@ -948,8 +964,11 @@ def run_hermes_mode(output_path: Path, *, catalog: str = "default") -> int:
         providers = importlib.import_module("providers")
         profile = providers.get_provider_profile("devin-direct")
         assert profile is not None and profile.name == "devin-direct", "devin-direct profile not loaded"
-        with _isolated_devin_probe_env(home_path / "probe_env"):
-            report["setup_status"] = profile.setup_status()
+        report["setup_status"] = _probe_setup_status(
+            profile,
+            home_path / "probe_env",
+            allow_auth_probe=allow_auth_probe,
+        )
         before_acp_snapshot = _snapshot_dir_files(watched_dirs)
 
         client = profile.create_client()
@@ -1134,6 +1153,13 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional override path for the JSON evidence report.",
     )
+    parser.add_argument(
+        "--allow-auth-probe",
+        action="store_true",
+        default=False,
+        help="Run profile.setup_status() inside an isolated credential-free probe env "
+        "(skipped by default to preserve strict read-only isolation of user credentials).",
+    )
     args = parser.parse_args(argv)
 
     if str(DEFAULT_HERMES_ROOT) not in sys.path:
@@ -1146,15 +1172,16 @@ def main(argv: list[str] | None = None) -> int:
     os.environ["PATH"] = clean_path
 
     if args.mode == "hermes":
-        return run_hermes_mode(args.output or HERMES_EVIDENCE_PATH, catalog=args.catalog)
+        return run_hermes_mode(
+            args.output or HERMES_EVIDENCE_PATH,
+            catalog=args.catalog,
+            allow_auth_probe=args.allow_auth_probe,
+        )
 
     output_path = args.output or EVIDENCE_PATH
 
     # Record recursive file (mtime_ns, size) snapshots of user dirs before running (no content reads).
-    watched_dirs = [
-        Path.home() / ".config" / "devin",
-        Path.home() / ".local" / "share" / "devin",
-    ]
+    watched_dirs = _watched_user_devin_dirs()
     before_snapshot = _snapshot_dir_files(watched_dirs)
 
     spawned_pids: set[int] = set()
@@ -1173,8 +1200,11 @@ def main(argv: list[str] | None = None) -> int:
         providers = importlib.import_module("providers")
         profile = providers.get_provider_profile("devin-direct")
         assert profile is not None and profile.name == "devin-direct", "devin-direct profile not loaded"
-        with _isolated_devin_probe_env(home_path / "probe_env"):
-            report["setup_status"] = profile.setup_status()
+        report["setup_status"] = _probe_setup_status(
+            profile,
+            home_path / "probe_env",
+            allow_auth_probe=args.allow_auth_probe,
+        )
         before_acp_snapshot = _snapshot_dir_files(watched_dirs)
 
         client = profile.create_client()

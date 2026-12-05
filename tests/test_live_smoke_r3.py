@@ -8,6 +8,7 @@ import importlib
 import importlib.util
 import json
 import os
+import sys
 import types
 from pathlib import Path
 from typing import Any
@@ -65,14 +66,15 @@ def test_run_hermes_tool_scenario_blocks_bridge_tools_without_model_tools_dispat
     }
     assert "handle_function_call" not in called_attr_names
 
-    model_tools = importlib.import_module("model_tools")
     dispatch_attempts: list[tuple[str, Any]] = []
 
     def _forbid_handle_function_call(function_name: str, function_args: Any, **_kwargs: Any) -> str:
         dispatch_attempts.append((function_name, function_args))
         raise AssertionError(f"model_tools.handle_function_call must never be called (got {function_name!r})")
 
-    monkeypatch.setattr(model_tools, "handle_function_call", _forbid_handle_function_call)
+    fake_model_tools = types.ModuleType("model_tools")
+    fake_model_tools.handle_function_call = _forbid_handle_function_call  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "model_tools", fake_model_tools)
 
     received_tool_messages: list[dict[str, Any]] = []
     turns = [
@@ -499,9 +501,125 @@ def test_validate_stats_telemetry_and_hermes_smoke_ok_predicate(tmp_path):
     assert smoke._evaluate_hermes_smoke_ok(dirty_acp_dir) is False
 
 
+def test_validate_stats_telemetry_never_republishes_unvalidated_rows_or_secret_keys(tmp_path):
+    """Astra r4 Medium #5: failed telemetry validation must never leak raw keys, values, or sample rows."""
+    smoke = _load_smoke_module("live_smoke_r4_med5")
+    tools = ["terminal", "read_file"]
+    forbidden = ["SECRET_VAL_XYZ", "FORBIDDEN_BODY_MARKER"]
+
+    # 1. Unexpected secret key + secret value in row 0: never republished in sample or reasons.
+    secret_key_path = tmp_path / "secret_key.jsonl"
+    bad_first_row = {
+        **_sample_stats_row(tools, ["terminal"]),
+        "SECRET_KEY_ABC": "SECRET_VAL_XYZ",
+    }
+    _write_jsonl(secret_key_path, [bad_first_row], mode=0o600)
+    res_secret = smoke._validate_stats_telemetry(
+        secret_key_path,
+        expected_create_count=1,
+        expected_tool_names=tools,
+        forbidden_substrings=forbidden,
+    )
+    serialized_secret = json.dumps(res_secret, ensure_ascii=False)
+    assert res_secret["all_rows_valid"] is False
+    assert res_secret["no_body_text_leaked"] is False
+    assert res_secret["sample_first_record"] is None
+    assert "SECRET_KEY_ABC" not in serialized_secret
+    assert "SECRET_VAL_XYZ" not in serialized_secret
+    assert any("extra_count=1" in r for r in res_secret["invalid_row_reasons"])
+
+    # 2. Invalid JSON with embedded secret text: no exception detail or raw snippet leaked.
+    bad_json_path = tmp_path / "bad_json.jsonl"
+    _write_jsonl(bad_json_path, ['{"broken": "SECRET_RAW_JSON_999"'], mode=0o600)
+    res_bad_json = smoke._validate_stats_telemetry(
+        bad_json_path,
+        expected_create_count=1,
+        expected_tool_names=tools,
+        forbidden_substrings=["SECRET_RAW_JSON_999"],
+    )
+    serialized_bad_json = json.dumps(res_bad_json, ensure_ascii=False)
+    assert res_bad_json["all_rows_valid"] is False
+    assert res_bad_json["sample_first_record"] is None
+    assert res_bad_json["invalid_row_reasons"] == ["line 1: invalid JSON"]
+    assert "SECRET_RAW_JSON_999" not in serialized_bad_json
+
+    # 3. Malformed tool_count containing secret string: raw value never echoed into reasons or sample.
+    bad_count_path = tmp_path / "bad_count.jsonl"
+    bad_count_row = {**_sample_stats_row(tools, []), "tool_count": "SECRET_COUNT_777"}
+    _write_jsonl(bad_count_path, [bad_count_row], mode=0o600)
+    res_bad_count = smoke._validate_stats_telemetry(
+        bad_count_path,
+        expected_create_count=1,
+        expected_tool_names=tools,
+        forbidden_substrings=["SECRET_COUNT_777"],
+    )
+    serialized_bad_count = json.dumps(res_bad_count, ensure_ascii=False)
+    assert res_bad_count["all_rows_valid"] is False
+    assert res_bad_count["sample_first_record"] is None
+    assert "SECRET_COUNT_777" not in serialized_bad_count
+    assert any("tool_count mismatch (expected 2)" in r for r in res_bad_count["invalid_row_reasons"])
+
+    # 4. Schema-valid row when forbidden text is detected in file: sample_first_record must still be None.
+    leak_valid_schema_path = tmp_path / "leak_valid_schema.jsonl"
+    valid_row = _sample_stats_row(tools, ["terminal"])
+    _write_jsonl(leak_valid_schema_path, [valid_row], mode=0o600)
+    res_leak = smoke._validate_stats_telemetry(
+        leak_valid_schema_path,
+        expected_create_count=1,
+        expected_tool_names=tools,
+        forbidden_substrings=["terminal"],
+    )
+    assert res_leak["all_rows_valid"] is True
+    assert res_leak["no_body_text_leaked"] is False
+    assert res_leak["sample_first_record"] is None
+
+    # 5. Clean valid row with no leak includes sample_first_record.
+    res_clean = smoke._validate_stats_telemetry(
+        leak_valid_schema_path,
+        expected_create_count=1,
+        expected_tool_names=tools,
+        forbidden_substrings=forbidden,
+    )
+    assert res_clean["all_rows_valid"] is True
+    assert res_clean["no_body_text_leaked"] is True
+    assert res_clean["sample_first_record"] == valid_row
+
+
+def test_watched_user_devin_dirs_covers_xdg_and_macos_and_deduplicates(tmp_path, monkeypatch):
+    """Astra r4 High #1: watched user Devin directories cover default, macOS, and custom XDG paths."""
+    smoke = _load_smoke_module("live_smoke_r4_watched_dirs")
+
+    fake_home = tmp_path / "fake_home"
+    custom_xdg_cfg = tmp_path / "custom_xdg_cfg"
+    custom_xdg_data = tmp_path / "custom_xdg_data"
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(custom_xdg_cfg))
+    monkeypatch.setenv("XDG_DATA_HOME", str(custom_xdg_data))
+
+    watched = smoke._watched_user_devin_dirs()
+    assert watched == [
+        fake_home / ".config" / "devin",
+        fake_home / ".local" / "share" / "devin",
+        fake_home / "Library" / "Application Support" / "devin",
+        custom_xdg_cfg / "devin",
+        custom_xdg_data / "devin",
+    ]
+
+    # When XDG vars point to the standard HOME locations, paths are deduplicated.
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(fake_home / ".config") + "/")
+    monkeypatch.setenv("XDG_DATA_HOME", str(fake_home / ".local" / "share"))
+    deduped = smoke._watched_user_devin_dirs()
+    assert deduped == [
+        fake_home / ".config" / "devin",
+        fake_home / ".local" / "share" / "devin",
+        fake_home / "Library" / "Application Support" / "devin",
+    ]
+
+
 def test_isolated_devin_probe_env_keeps_user_devin_dirs_untouched(tmp_path, monkeypatch):
-    """Low #1: _isolated_devin_probe_env isolates HOME/XDG writes while symlinking existing credentials."""
+    """Astra r4 High #1: _isolated_devin_probe_env never symlinks or copies user credentials."""
     smoke = _load_smoke_module("live_smoke_r3_probe_env")
+    assert "os.symlink" not in SMOKE_PATH.read_text(encoding="utf-8")
 
     fake_home = tmp_path / "fake_user_home"
     user_cfg_dir = fake_home / ".config" / "devin"
@@ -516,7 +634,7 @@ def test_isolated_devin_probe_env_keeps_user_devin_dirs_untouched(tmp_path, monk
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.delenv("XDG_DATA_HOME", raising=False)
 
-    watched = [user_cfg_dir, user_data_dir]
+    watched = smoke._watched_user_devin_dirs()
     before = smoke._snapshot_dir_files(watched)
 
     probe_root = tmp_path / "probe_root"
@@ -524,12 +642,32 @@ def test_isolated_devin_probe_env_keeps_user_devin_dirs_untouched(tmp_path, monk
         assert Path(os.environ["HOME"]) == probe_root / "home"
         assert Path(os.environ["XDG_CONFIG_HOME"]) == probe_root / "xdg_config"
         assert Path(os.environ["XDG_DATA_HOME"]) == probe_root / "xdg_data"
-        linked = probe_root / "xdg_data" / "devin" / "credentials.toml"
-        assert linked.is_symlink()
-        assert linked.resolve() == real_creds.resolve()
+        # No symlink or copy of user credentials.toml may exist anywhere in probe_root.
+        assert not (probe_root / "xdg_data" / "devin" / "credentials.toml").exists()
+        assert not (probe_root / "xdg_data" / "devin" / "credentials.toml").is_symlink()
+        assert not (probe_root / "home" / ".local" / "share" / "devin" / "credentials.toml").exists()
+        assert not (probe_root / "home" / ".local" / "share" / "devin" / "credentials.toml").is_symlink()
         # Simulate `devin auth status` writing state/cache files under XDG dirs.
         (Path(os.environ["XDG_CONFIG_HOME"]) / "devin" / "probe_state.json").write_text("{}", encoding="utf-8")
         (Path(os.environ["XDG_DATA_HOME"]) / "devin" / "probe.log").write_text("ok\n", encoding="utf-8")
+
+    # Default _probe_setup_status skips calling profile.setup_status() completely.
+    probe_calls: list[dict[str, str]] = []
+
+    def _fake_setup_status() -> dict[str, Any]:
+        probe_calls.append({"HOME": os.environ.get("HOME", "")})
+        return {"available": True, "logged_in": False}
+
+    fake_profile = types.SimpleNamespace(setup_status=_fake_setup_status)
+    skipped = smoke._probe_setup_status(fake_profile, tmp_path / "probe_skipped", allow_auth_probe=False)
+    assert skipped["skipped"] is True
+    assert probe_calls == []
+
+    # Opt-in allow_auth_probe=True runs inside isolated probe env without symlinking credentials.
+    probed = smoke._probe_setup_status(fake_profile, tmp_path / "probe_optin", allow_auth_probe=True)
+    assert probed == {"available": True, "logged_in": False}
+    assert len(probe_calls) == 1
+    assert Path(probe_calls[0]["HOME"]) == tmp_path / "probe_optin" / "home"
 
     # Original environment restored and user Devin directories untouched.
     assert os.environ.get("HOME") == str(fake_home)

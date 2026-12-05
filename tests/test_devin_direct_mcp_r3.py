@@ -1,4 +1,4 @@
-"""Regression tests for Astra r3 Medium #1, #2, and #3 in ``hermes_plugin/devin-direct/mcp_server.py``."""
+"""Regression tests for Astra r3/r4 findings in ``hermes_plugin/devin-direct/mcp_server.py``."""
 
 from __future__ import annotations
 
@@ -40,18 +40,21 @@ def _post_raw(url: str, payload: dict[str, Any]) -> tuple[int, bytes, dict[str, 
         return resp.status, raw, parsed
 
 
-def _make_tool(name: str, *, description: str = "Desc.", parameters: dict[str, Any] | None = None) -> dict[str, Any]:
+def _make_tool(name: str, *, description: str = "Desc.", parameters: Any = None) -> dict[str, Any]:
     return {
         "type": "function",
         "function": {
             "name": name,
             "description": description,
-            "parameters": parameters
-            or {
-                "type": "object",
-                "properties": {"arg": {"type": "string"}},
-                "required": ["arg"],
-            },
+            "parameters": (
+                parameters
+                if parameters is not None
+                else {
+                    "type": "object",
+                    "properties": {"arg": {"type": "string"}},
+                    "required": ["arg"],
+                }
+            ),
         },
     }
 
@@ -285,11 +288,129 @@ def test_compact_input_schema_preserves_full_json_schema_contract_and_strips_onl
 
 def test_compact_input_schema_root_and_non_root_booleans(mcp_mod):
     assert mcp_mod.compact_input_schema(None, is_root=True) == {"type": "object", "properties": {}}
-    assert mcp_mod.compact_input_schema(False, is_root=True) == {"type": "object", "properties": {}}
-    assert mcp_mod.compact_input_schema(True, is_root=True) == {"type": "object", "properties": {}}
+    assert mcp_mod.compact_input_schema(False, is_root=True) == {"type": "object", "properties": {}, "not": {}}
+    assert mcp_mod.compact_input_schema(True, is_root=True) == {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": True,
+    }
     assert mcp_mod.compact_input_schema(False, is_root=False) is False
     assert mcp_mod.compact_input_schema(True, is_root=False) is True
     assert mcp_mod.compact_input_schema(None, is_root=False) == {}
+
+
+def test_normalize_and_manifest_preserve_root_booleans_and_combinators_end_to_end(mcp_mod):
+    # Root boolean schemas preserve reject-all / accept-all semantics as object-root JSON Schemas.
+    assert mcp_mod.normalize_input_schema(False) == {"type": "object", "properties": {}, "not": {}}
+    assert mcp_mod.normalize_input_schema(True) == {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": True,
+    }
+    assert mcp_mod.normalize_input_schema(None) == {"type": "object", "properties": {}}
+    assert mcp_mod.normalize_input_schema("not-a-dict") == {"type": "object", "properties": {}}
+
+    one_of_schema = {
+        "type": "object",
+        "description": "Require exactly one of a or b",
+        "properties": {
+            "a": {"type": "string", "description": "Option A"},
+            "b": {"type": "string", "description": "Option B"},
+            "opt": {
+                "anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}],
+                "description": "Optional string",
+            },
+            "guarded_union": {
+                "minLength": 3,
+                "anyOf": [{"type": "string"}, {"type": "null"}],
+            },
+            "bool_union": {
+                "anyOf": [False, {"type": "null"}],
+            },
+            "literal_const": {
+                "const": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            },
+        },
+        "oneOf": [{"required": ["a"]}, {"required": ["b"]}],
+    }
+    typeless_combinators = {
+        "oneOf": [{"required": ["a"]}, {"required": ["b"]}],
+        "allOf": [{"not": {"required": ["forbidden"]}}],
+        "if": {"properties": {"mode": {"const": "strict"}}},
+        "then": {"required": ["a"]},
+        "else": {"required": ["b"]},
+    }
+    root_nullable_combinator = {
+        "type": "object",
+        "properties": {"x": {"type": "string"}},
+        "anyOf": [{"required": ["x"]}, {"type": "null"}],
+    }
+    one_of_snapshot = copy.deepcopy(one_of_schema)
+
+    tools = [
+        _make_tool("reject_all", description="Never accepts any input.", parameters=False),
+        _make_tool("accept_all", description="Accepts any object.", parameters=True),
+        _make_tool("choice_tool", description="Pick a or b.", parameters=one_of_schema),
+        _make_tool("typeless_tool", description="Missing root type.", parameters=typeless_combinators),
+        _make_tool("root_nullable", description="Root anyOf with null.", parameters=root_nullable_combinator),
+    ]
+
+    manifest, _h2m, m2h, _sig = mcp_mod.build_tool_manifest(tools)
+    # Input schemas must not be mutated.
+    assert one_of_schema == one_of_snapshot
+
+    by_name = {item["name"]: item["inputSchema"] for item in manifest}
+    assert by_name["reject_all"] == {"type": "object", "properties": {}, "not": {}}
+    assert by_name["accept_all"] == {"type": "object", "properties": {}, "additionalProperties": True}
+    assert by_name["choice_tool"]["oneOf"] == [{"required": ["a"]}, {"required": ["b"]}]
+    # Pure nested nullable union collapses cleanly while guarded/bool/const/root shapes stay intact.
+    assert by_name["choice_tool"]["properties"]["opt"] == {
+        "type": "string",
+        "minLength": 1,
+        "description": "Optional string",
+    }
+    assert by_name["choice_tool"]["properties"]["guarded_union"] == {
+        "minLength": 3,
+        "anyOf": [{"type": "string"}, {"type": "null"}],
+    }
+    assert by_name["choice_tool"]["properties"]["bool_union"] == {"anyOf": [False, {"type": "null"}]}
+    assert by_name["choice_tool"]["properties"]["literal_const"] == {
+        "const": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+    }
+    assert by_name["typeless_tool"]["type"] == "object"
+    assert by_name["typeless_tool"]["properties"] == {}
+    assert by_name["typeless_tool"]["oneOf"] == [{"required": ["a"]}, {"required": ["b"]}]
+    assert by_name["typeless_tool"]["allOf"] == [{"not": {"required": ["forbidden"]}}]
+    assert by_name["typeless_tool"]["if"] == {"properties": {"mode": {"const": "strict"}}}
+    assert by_name["typeless_tool"]["then"] == {"required": ["a"]}
+    assert by_name["typeless_tool"]["else"] == {"required": ["b"]}
+    assert by_name["root_nullable"] == root_nullable_combinator
+
+    # Verify preservation through compact_tool_manifest.
+    compacted = mcp_mod.compact_tool_manifest(manifest)
+    compacted_by_name = {item["name"]: item["inputSchema"] for item in compacted}
+    assert compacted_by_name["reject_all"] == {"type": "object", "properties": {}, "not": {}}
+    assert compacted_by_name["accept_all"] == {"type": "object", "properties": {}, "additionalProperties": True}
+    assert compacted_by_name["choice_tool"]["oneOf"] == [{"required": ["a"]}, {"required": ["b"]}]
+    assert compacted_by_name["choice_tool"]["properties"]["opt"] == {"type": "string", "minLength": 1}
+    assert compacted_by_name["typeless_tool"]["oneOf"] == [{"required": ["a"]}, {"required": ["b"]}]
+
+    # Verify preservation through live HermesMCPServer tools/list.
+    srv = mcp_mod.HermesMCPServer(manifest, m2h, on_tool_call=lambda _c: None)
+    try:
+        st, raw, parsed = _post_raw(
+            srv.url, {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+        )
+        assert st == 200
+        assert len(raw) <= mcp_mod.DEFAULT_MCP_TOOLS_LIST_MAX_BYTES
+        listed_by_name = {item["name"]: item["inputSchema"] for item in parsed["result"]["tools"]}
+        assert listed_by_name["reject_all"] == {"type": "object", "properties": {}, "not": {}}
+        assert listed_by_name["accept_all"] == {"type": "object", "properties": {}, "additionalProperties": True}
+        assert listed_by_name["choice_tool"]["oneOf"] == [{"required": ["a"]}, {"required": ["b"]}]
+        assert listed_by_name["typeless_tool"]["oneOf"] == [{"required": ["a"]}, {"required": ["b"]}]
+        assert listed_by_name["root_nullable"] == root_nullable_combinator
+    finally:
+        srv.close()
 
 
 def test_compact_type_expr_handles_booleans_refs_and_combinators(mcp_mod):
@@ -388,19 +509,27 @@ def test_tools_list_paginates_200_tools_within_7500_byte_wire_limit_without_drop
         assert len(srv.compact_manifest) == 200
         assert srv.compact_pages == pages
 
-        # Walk all pages with both integer IDs and 36-char UUID IDs; every single wire response <= 7500 bytes!
-        for req_id_factory in (lambda n: n, lambda n: f"550e8400-e29b-41d4-a716-{n:012d}"):
+        # Walk all pages with integer IDs, 36-char UUID IDs, AND 256-char IDs; every wire response <= 7500 bytes!
+        for req_id_factory, expect_default_page_count in (
+            (lambda n: n, True),
+            (lambda n: f"550e8400-e29b-41d4-a716-{n:012d}", True),
+            (lambda n: ("r" * 244) + f"-{n:011d}", False),
+        ):
             collected: list[dict[str, Any]] = []
             cursor: str | None = None
             page_num = 0
             while True:
+                req_id = req_id_factory(page_num + 1)
+                if not expect_default_page_count:
+                    assert len(req_id) == 256
                 params = {"cursor": cursor} if cursor is not None else {}
                 status, raw, parsed = _post_raw(
                     srv.url,
-                    {"jsonrpc": "2.0", "id": req_id_factory(page_num + 1), "method": "tools/list", "params": params},
+                    {"jsonrpc": "2.0", "id": req_id, "method": "tools/list", "params": params},
                 )
                 assert status == 200
                 assert "error" not in parsed
+                assert parsed["id"] == req_id
                 assert len(raw) <= mcp_mod.DEFAULT_MCP_TOOLS_LIST_MAX_BYTES, (
                     f"Page {page_num} wire payload was {len(raw)} bytes > {mcp_mod.DEFAULT_MCP_TOOLS_LIST_MAX_BYTES}"
                 )
@@ -413,20 +542,45 @@ def test_tools_list_paginates_200_tools_within_7500_byte_wire_limit_without_drop
                 else:
                     break
 
-            assert page_num == len(pages)
+            if expect_default_page_count:
+                assert page_num == len(pages)
+            else:
+                assert page_num >= len(pages)
             assert [t["name"] for t in collected] == [f"tool_{i:03d}" for i in range(200)]
             # Contract keywords survived compaction & pagination on every tool.
             assert collected[0]["inputSchema"]["additionalProperties"] is False
             assert collected[-1]["inputSchema"]["properties"]["query"] == {"type": "string", "minLength": 1}
             assert collected[-1]["inputSchema"]["properties"]["limit"] == {"type": "integer", "exclusiveMinimum": 0}
+
+        # Out-of-range cursor and huge 5,000-digit cursor return -32602 with fixed "Invalid cursor".
+        for bad_cursor in (str(len(pages)), "9" * 5000):
+            st_bad, raw_bad, bad_res = _post_raw(
+                srv.url,
+                {"jsonrpc": "2.0", "id": 99, "method": "tools/list", "params": {"cursor": bad_cursor}},
+            )
+            assert st_bad == 200
+            assert len(raw_bad) <= mcp_mod.DEFAULT_MCP_TOOLS_LIST_MAX_BYTES
+            assert bad_res["error"] == {"code": -32602, "message": "Invalid cursor"}
+
+        # An absurdly huge request_id that cannot even fit in 7500 bytes fails cleanly with -32000 and id=None.
+        st_huge_id, raw_huge_id, huge_id_res = _post_raw(
+            srv.url,
+            {"jsonrpc": "2.0", "id": "z" * 10000, "method": "tools/list", "params": {}},
+        )
+        assert st_huge_id == 200
+        assert len(raw_huge_id) <= mcp_mod.DEFAULT_MCP_TOOLS_LIST_MAX_BYTES
+        assert huge_id_res["id"] is None
+        assert huge_id_res["error"]["code"] == -32000
     finally:
         srv.close()
 
 
 def test_tools_list_invalid_cursors_and_empty_manifest_and_oversized_single_tool(mcp_mod):
-    # (a) Empty manifest: page 0 is [], no nextCursor, invalid cursors -> -32602.
+    # (a) Empty manifest: page 0 is [], no nextCursor, invalid cursors (including 5,000 digits) -> -32602.
     empty_pages = mcp_mod.paginate_tool_manifest([])
     assert empty_pages == []
+    assert mcp_mod._parse_tools_list_cursor("9" * 5000, 1) is None
+    assert mcp_mod._parse_tools_list_cursor("9" * 5000, 100) is None
     srv_empty = mcp_mod.HermesMCPServer([], {}, on_tool_call=lambda _c: None)
     try:
         st, _raw, res = _post_raw(srv_empty.url, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
@@ -434,13 +588,14 @@ def test_tools_list_invalid_cursors_and_empty_manifest_and_oversized_single_tool
         assert res["result"] == {"tools": []}
         assert "nextCursor" not in res["result"]
 
-        for bad_cursor in ("1", "-1", "abc", "", "01", 1, True):
-            st_err, _raw, err_res = _post_raw(
+        for bad_cursor in ("1", "-1", "abc", "", "01", 1, True, "9" * 5000):
+            st_err, raw_err, err_res = _post_raw(
                 srv_empty.url,
                 {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {"cursor": bad_cursor}},
             )
             assert st_err == 200
-            assert err_res["error"]["code"] == -32602
+            assert len(raw_err) <= mcp_mod.DEFAULT_MCP_TOOLS_LIST_MAX_BYTES
+            assert err_res["error"] == {"code": -32602, "message": "Invalid cursor"}
 
         st_bad_params, _raw, bad_params_res = _post_raw(
             srv_empty.url,
@@ -451,7 +606,9 @@ def test_tools_list_invalid_cursors_and_empty_manifest_and_oversized_single_tool
     finally:
         srv_empty.close()
 
-    # (b) Oversized single tool: placed alone on its own page so pagination makes forward progress.
+    # (b) Oversized single tool (250 properties, ~13.6 KB): paginate_tool_manifest raises
+    # ToolManifestBudgetError, HermesMCPServer.__init__ still succeeds, and tools/list fails
+    # explicitly with JSON-RPC -32000 in a strictly bounded <= 7500-byte wire response.
     huge_props = {f"field_{i:03d}": {"type": "string", "pattern": "^[a-z0-9]+$"} for i in range(250)}
     tools = [
         _make_tool("before_small"),
@@ -459,28 +616,88 @@ def test_tools_list_invalid_cursors_and_empty_manifest_and_oversized_single_tool
         _make_tool("after_small"),
     ]
     manifest, _h2m, m2h, _sig = mcp_mod.build_tool_manifest(tools)
-    pages = mcp_mod.paginate_tool_manifest(manifest, max_total_bytes=7500)
-    assert [[t["name"] for t in p] for p in pages] == [["before_small"], ["huge_tool"], ["after_small"]]
+    with pytest.raises(mcp_mod.ToolManifestBudgetError):
+        mcp_mod.paginate_tool_manifest(manifest, max_total_bytes=7500)
 
     srv = mcp_mod.HermesMCPServer(manifest, m2h, on_tool_call=lambda _c: None, max_tools_list_bytes=7500)
     try:
-        names = []
-        cursor = None
-        for expected_idx in range(3):
-            params = {"cursor": cursor} if cursor is not None else {}
-            st, raw, res = _post_raw(srv.url, {"jsonrpc": "2.0", "id": expected_idx + 1, "method": "tools/list", "params": params})
-            assert st == 200
-            names.extend(t["name"] for t in res["result"]["tools"])
-            if expected_idx != 1:  # non-oversized pages strictly fit
-                assert len(raw) <= 7500
-            cursor = res["result"].get("nextCursor")
-        assert cursor is None
-        assert names == ["before_small", "huge_tool", "after_small"]
+        st, raw, res = _post_raw(srv.url, {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+        assert st == 200
+        assert "result" not in res
+        assert res["id"] == 1
+        assert res["error"]["code"] == -32000
+        assert "wire byte budget" in res["error"]["message"]
+        assert len(raw) <= 7500
 
-        # Out-of-range cursor equal to len(pages) returns -32602.
-        st_oor, _raw, oor = _post_raw(srv.url, {"jsonrpc": "2.0", "id": 99, "method": "tools/list", "params": {"cursor": "3"}})
-        assert st_oor == 200
-        assert oor["error"]["code"] == -32602
+        # Even if the caller also sends a huge request_id, the error response remains strictly <= 7500 bytes.
+        st_huge, raw_huge, res_huge = _post_raw(
+            srv.url, {"jsonrpc": "2.0", "id": "q" * 9000, "method": "tools/list", "params": {}}
+        )
+        assert st_huge == 200
+        assert "result" not in res_huge
+        assert res_huge["id"] is None
+        assert res_huge["error"]["code"] == -32000
+        assert len(raw_huge) <= 7500
+    finally:
+        srv.close()
+
+
+def test_tools_list_256_char_request_id_repaginates_boundary_catalog_strictly_within_7500_bytes(mcp_mod):
+    # Build a catalog that lands right near the 7500-byte single-page ceiling for short IDs,
+    # so a 256-char request_id would overflow 7500 bytes unless pagination accounts for the actual id.
+    tools = [
+        _make_tool(
+            f"tight_{i:02d}",
+            description="",
+            parameters={
+                "type": "object",
+                "properties": {"payload": {"type": "string", "minLength": 1}},
+                "required": ["payload"],
+            },
+        )
+        for i in range(60)
+    ]
+    manifest, _h2m, m2h, _sig = mcp_mod.build_tool_manifest(tools)
+    # Trim tool count until single-page response with id=1 sits in (7300, 7500].
+    while len(manifest) > 1 and mcp_mod._tools_list_response_bytes(
+        mcp_mod.compact_tool_manifest(manifest, request_id=1), request_id=1
+    ) > 7480:
+        manifest.pop()
+    assert 7300 < mcp_mod._tools_list_response_bytes(
+        mcp_mod.compact_tool_manifest(manifest, request_id=1), request_id=1
+    ) <= 7480
+
+    long_id = "x" * 256
+    # Naive unpaginated response with the 256-char id would exceed 7500 bytes.
+    assert mcp_mod._tools_list_response_bytes(
+        mcp_mod.compact_tool_manifest(manifest, request_id=1), request_id=long_id
+    ) > 7500
+
+    long_pages = mcp_mod.paginate_tool_manifest(manifest, max_total_bytes=7500, request_id=long_id)
+    assert len(long_pages) >= 2
+
+    srv = mcp_mod.HermesMCPServer(manifest, m2h, on_tool_call=lambda _c: None, max_tools_list_bytes=7500)
+    try:
+        collected: list[str] = []
+        cursor: str | None = None
+        pages_seen = 0
+        while True:
+            params = {"cursor": cursor} if cursor is not None else {}
+            st, raw, parsed = _post_raw(
+                srv.url,
+                {"jsonrpc": "2.0", "id": long_id, "method": "tools/list", "params": params},
+            )
+            assert st == 200
+            assert "error" not in parsed
+            assert parsed["id"] == long_id
+            assert len(raw) <= 7500
+            collected.extend(t["name"] for t in parsed["result"]["tools"])
+            pages_seen += 1
+            cursor = parsed["result"].get("nextCursor")
+            if cursor is None:
+                break
+        assert pages_seen == len(long_pages)
+        assert collected == [t["name"] for t in manifest]
     finally:
         srv.close()
 

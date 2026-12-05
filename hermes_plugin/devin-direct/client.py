@@ -15,6 +15,7 @@ import threading
 import time
 import uuid
 import weakref
+from collections.abc import Iterable
 from types import SimpleNamespace
 from typing import Any, Iterator
 
@@ -97,6 +98,16 @@ def _prompt_blocks_bytes(prompt_blocks: list[dict[str, Any]]) -> int:
         return 0
 
 
+def _dir_fd_is_safe(dir_fd: int, euid: int) -> bool:
+    """Return True iff ``dir_fd`` is a trusted directory owned by euid/root without non-sticky group/world write."""
+    dir_st = os.fstat(dir_fd)
+    if not stat.S_ISDIR(dir_st.st_mode):
+        return False
+    owner_ok = dir_st.st_uid in (euid, 0)
+    perm_ok = (dir_st.st_mode & 0o022) == 0 or bool(dir_st.st_mode & stat.S_ISVTX)
+    return owner_ok and perm_ok
+
+
 def _append_stats_record(record: dict[str, Any]) -> None:
     """Opt-in JSONL stats logger (0600) controlled by ``HERMES_DEVIN_DIRECT_STATS``."""
     raw_path = os.getenv(STATS_ENV_VAR, "").strip()
@@ -106,6 +117,12 @@ def _append_stats_record(record: dict[str, Any]) -> None:
         path = os.path.expanduser(raw_path)
         if not path or path.endswith("/") or (os.altsep and path.endswith(os.altsep)):
             logger.debug("Refusing %s path with empty path or trailing separator", STATS_ENV_VAR)
+            return
+        sep_normalized = path.replace(os.altsep, "/") if os.altsep else path
+        if os.sep != "/":
+            sep_normalized = sep_normalized.replace(os.sep, "/")
+        if any(part == ".." for part in sep_normalized.split("/")):
+            logger.debug("Refusing %s path containing '..' component", STATS_ENV_VAR)
             return
         parent, basename = os.path.split(path)
         if not basename or basename in (".", ".."):
@@ -130,28 +147,48 @@ def _append_stats_record(record: dict[str, Any]) -> None:
                     os.close(fd)
                 return
 
-            parent_dir = parent or "."
-            if not os.path.lexists(parent_dir):
-                os.makedirs(parent_dir, mode=0o700, exist_ok=True)
+            if path.startswith("/"):
+                parent_parts = [part for part in parent.split("/") if part and part != "."]
+            else:
+                cwd = os.getcwd()
+                if not cwd.startswith("/") or any(part == ".." for part in cwd.split("/")):
+                    logger.debug("Refusing %s: unable to resolve relative path safely", STATS_ENV_VAR)
+                    return
+                cwd_parts = [part for part in cwd.split("/") if part and part != "."]
+                rel_parts = [part for part in parent.split("/") if part and part != "."]
+                parent_parts = cwd_parts + rel_parts
 
-            dir_flags = (
+            root_flags = (
                 os.O_RDONLY
                 | getattr(os, "O_DIRECTORY", 0)
-                | getattr(os, "O_NOFOLLOW", 0)
                 | getattr(os, "O_CLOEXEC", 0)
             )
-            dir_fd: int | None = None
+            step_flags = root_flags | getattr(os, "O_NOFOLLOW", 0)
+            euid = os.geteuid()
+            cur_fd: int | None = None
             fd: int | None = None
             try:
-                dir_fd = os.open(parent_dir, dir_flags)
-                dir_st = os.fstat(dir_fd)
-                euid = os.geteuid()
-                if not stat.S_ISDIR(dir_st.st_mode):
-                    logger.debug("Refusing %s: parent is not a directory", STATS_ENV_VAR)
-                    return
-                owner_ok = dir_st.st_uid == euid or dir_st.st_uid == 0
-                perm_ok = (dir_st.st_mode & 0o002) == 0 or bool(dir_st.st_mode & stat.S_ISVTX)
-                if not (owner_ok and perm_ok):
+                cur_fd = os.open("/", root_flags)
+                for part in parent_parts:
+                    if not _dir_fd_is_safe(cur_fd, euid):
+                        logger.debug("Refusing %s: unsafe parent directory ownership or permissions", STATS_ENV_VAR)
+                        return
+                    try:
+                        next_fd = os.open(part, step_flags, dir_fd=cur_fd)
+                    except FileNotFoundError:
+                        try:
+                            os.mkdir(part, 0o700, dir_fd=cur_fd)
+                        except FileExistsError:
+                            pass
+                        next_fd = os.open(part, step_flags, dir_fd=cur_fd)
+                    prev_fd = cur_fd
+                    cur_fd = next_fd
+                    try:
+                        os.close(prev_fd)
+                    except OSError:
+                        pass
+
+                if not _dir_fd_is_safe(cur_fd, euid):
                     logger.debug("Refusing %s: unsafe parent directory ownership or permissions", STATS_ENV_VAR)
                     return
 
@@ -163,7 +200,7 @@ def _append_stats_record(record: dict[str, Any]) -> None:
                     | getattr(os, "O_NONBLOCK", 0)
                     | getattr(os, "O_CLOEXEC", 0)
                 )
-                fd = os.open(basename, file_flags, 0o600, dir_fd=dir_fd)
+                fd = os.open(basename, file_flags, 0o600, dir_fd=cur_fd)
                 st = os.fstat(fd)
                 if not stat.S_ISREG(st.st_mode):
                     logger.debug("Refusing %s: target is not a regular file", STATS_ENV_VAR)
@@ -196,9 +233,9 @@ def _append_stats_record(record: dict[str, Any]) -> None:
                         os.close(fd)
                     except OSError:
                         pass
-                if dir_fd is not None:
+                if cur_fd is not None:
                     try:
-                        os.close(dir_fd)
+                        os.close(cur_fd)
                     except OSError:
                         pass
     except Exception as exc:
@@ -527,6 +564,26 @@ def _normalize_usage(raw_usage: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def _materialize_request_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Copy request kwargs and materialize one-shot ``tools``/``messages`` iterables once."""
+    normalized = dict(kwargs)
+    tools = normalized.get("tools")
+    if (
+        tools is not None
+        and not isinstance(tools, (list, tuple, str, bytes, bytearray, dict))
+        and isinstance(tools, Iterable)
+    ):
+        normalized["tools"] = list(tools)
+    messages = normalized.get("messages")
+    if (
+        messages is not None
+        and not isinstance(messages, (list, str, bytes, bytearray, dict))
+        and isinstance(messages, Iterable)
+    ):
+        normalized["messages"] = list(messages)
+    return normalized
+
+
 def _extract_base_stats_metadata(kwargs: dict[str, Any]) -> tuple[list[str], int, int]:
     """Compute ``(tool_names, tools_json_bytes, system_prompt_chars)`` safely from request kwargs."""
     tools = kwargs.get("tools")
@@ -540,7 +597,11 @@ def _extract_base_stats_metadata(kwargs: dict[str, Any]) -> tuple[list[str], int
     tools_json_bytes = 0
     try:
         tools_json_bytes = len(
-            json.dumps(tools if isinstance(tools, list) else [], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            json.dumps(
+                tools if isinstance(tools, (list, tuple)) else [],
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
         )
     except Exception:
         tools_json_bytes = 0
@@ -929,6 +990,16 @@ class DevinDirectClient:
         self._reaper_stop.set()
         self.cancel()
         with self._lock:
+            requests = tuple(self._requests)
+        for req in requests:
+            stream = req.stream() if req.stream is not None else None
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+            req.finalize()
+        with self._lock:
             sessions = list(self._sessions)
             self._sessions.clear()
         for session in sessions:
@@ -947,10 +1018,11 @@ class DevinDirectClient:
 
     async def _acreate(self, **kwargs: Any) -> Any:
         request = self._register_request()
-        request.init_stats_from_kwargs(kwargs)
         try:
-            result = await asyncio.to_thread(self._create, request, **kwargs)
-            return AsyncStream(result) if kwargs.get("stream") else result
+            normalized = _materialize_request_kwargs(kwargs)
+            request.init_stats_from_kwargs(normalized)
+            result = await asyncio.to_thread(self._create, request, **normalized)
+            return AsyncStream(result) if normalized.get("stream") else result
         except asyncio.CancelledError:
             request.cancel()
             request.finalize()
@@ -968,12 +1040,13 @@ class DevinDirectClient:
     def _create(self, request: _ActiveRequest | None = None, **kwargs: Any) -> Any:
         request = request or self._register_request()
         try:
-            request.init_stats_from_kwargs(kwargs)
-            stream = Stream(self._run_request(request, kwargs), request)
+            normalized = _materialize_request_kwargs(kwargs)
+            request.init_stats_from_kwargs(normalized)
+            stream = Stream(self._run_request(request, normalized), request)
         except BaseException:
             request.finalize()
             raise
-        if kwargs.get("stream"):
+        if normalized.get("stream"):
             return stream
         try:
             final_response = None
@@ -1173,7 +1246,11 @@ class DevinDirectClient:
             tool_names = [mcp_to_hermes.get(item["name"], item["name"]) for item in manifest]
             try:
                 tools_json_bytes = len(
-                    json.dumps(tools if isinstance(tools, list) else [], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                    json.dumps(
+                        tools if isinstance(tools, (list, tuple)) else [],
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
                 )
             except (TypeError, ValueError):
                 tools_json_bytes = 0
