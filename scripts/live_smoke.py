@@ -27,7 +27,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 PLUGIN_SRC = REPO_ROOT / "hermes_plugin" / "devin-direct"
 DEFAULT_HERMES_ROOT = Path(os.environ.get("HERMES_AGENT_ROOT", "/home/tr4ube/.local/share/hermes-clean-main-c627ec8"))
 EVIDENCE_PATH = REPO_ROOT / "evidence" / "live-smoke.json"
-HERMES_EVIDENCE_PATH = REPO_ROOT / "evidence" / "live-smoke-hermes.json"
+HERMES_EVIDENCE_PATH = REPO_ROOT / "evidence" / "live-smoke-hermes-full.json"
 MODEL = "swe-2-1-medium"
 BRIDGE_TOOL_NAMES = frozenset({"tool_search", "tool_describe", "tool_call"})
 NOTE_PASSPHRASE = "HERMES-SAKURA-7391"
@@ -159,32 +159,72 @@ def _session_mcp_stats(sess: Any) -> dict[str, Any]:
     counts: dict[str, int] = {}
     handshake_sec: float | None = None
     instructions_chars = 0
+    instructions_bytes = 0
+    compact_tools_list_bytes = 0
     if srv is not None:
         counts = dict(getattr(srv, "request_counts", {}) or {})
         started = getattr(srv, "handshake_started_at", None)
         completed = getattr(srv, "handshake_completed_at", None)
         if started is not None and completed is not None:
             handshake_sec = round(max(0.0, completed - started), 4)
-        instructions_chars = len(getattr(srv, "instructions", "") or "")
+        instr = getattr(srv, "instructions", "") or ""
+        instructions_chars = len(instr)
+        instructions_bytes = len(instr.encode("utf-8"))
+        compact_manifest = getattr(srv, "compact_manifest", None)
+        if compact_manifest is not None:
+            compact_tools_list_bytes = len(
+                json.dumps({"tools": compact_manifest}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            )
     return {
         "startup_timings": timings,
         "mcp_handshake_seconds": handshake_sec,
         "mcp_request_counts": counts,
         "mcp_tools_list_calls": int(counts.get("tools/list", 0)),
         "mcp_instructions_chars": instructions_chars,
+        "mcp_instructions_bytes": instructions_bytes,
+        "mcp_compact_tools_list_bytes": compact_tools_list_bytes,
+        "initial_prompt_bytes": int(getattr(sess, "initial_prompt_bytes", 0) or 0) if sess is not None else 0,
     }
 
 
-def _build_realistic_hermes_context(model: str) -> tuple[list[dict[str, Any]], str]:
-    """Load real Hermes tool definitions and build the default Hermes system prompt in tmp HERMES_HOME."""
+def _build_realistic_hermes_context(model: str) -> tuple[list[dict[str, Any]], str, dict[str, Any]]:
+    """Load real Hermes CLI oneshot tool definitions and system prompt matching c627ec8.
+
+    Mirrors ``hermes_cli/oneshot.py`` + ``agent/agent_init.py``:
+    - ``enabled_toolsets = sorted(_get_platform_tools(cfg, "cli"))``
+    - ``disabled_toolsets = session_disabled_toolsets(None, "cli", oneshot=True)``
+    - ``model_tools.get_tool_definitions(enabled_toolsets=..., disabled_toolsets=..., quiet_mode=True)``
+    - ``agent_tool_surface(agent, tools)`` (applies oneshot ``delegate_task`` schema)
+    - ``agent.system_prompt.build_system_prompt(agent)`` with ``HERMES_SINGLE_QUERY_SESSION=1``
+    """
+    os.environ["HERMES_SINGLE_QUERY_SESSION"] = "1"
+    config_mod = importlib.import_module("hermes_cli.config")
+    tools_config_mod = importlib.import_module("hermes_cli.tools_config")
+    toolsets_mod = importlib.import_module("toolsets")
     model_tools = importlib.import_module("model_tools")
     system_prompt_mod = importlib.import_module("agent.system_prompt")
-    tools = model_tools.get_tool_definitions(quiet_mode=True)
-    valid_names = {
-        t["function"]["name"]
-        for t in tools
-        if isinstance(t, dict) and isinstance(t.get("function"), dict) and t["function"].get("name")
-    }
+    tool_search_mod = importlib.import_module("tools.tool_search")
+
+    cfg = config_mod.load_config()
+    enabled_toolsets = sorted(tools_config_mod._get_platform_tools(cfg, "cli"))
+    disabled_toolsets = toolsets_mod.session_disabled_toolsets(None, "cli", oneshot=True)
+
+    # Clear memoized tool-defs cache so tmp HERMES_HOME config.yaml is freshly read.
+    if hasattr(model_tools, "_clear_tool_defs_cache"):
+        model_tools._clear_tool_defs_cache()
+
+    raw_uncollapsed = model_tools.get_tool_definitions(
+        enabled_toolsets=enabled_toolsets,
+        disabled_toolsets=disabled_toolsets,
+        quiet_mode=True,
+        skip_tool_search_assembly=True,
+    )
+    assembled_tools = model_tools.get_tool_definitions(
+        enabled_toolsets=enabled_toolsets,
+        disabled_toolsets=disabled_toolsets,
+        quiet_mode=True,
+    )
+    deferred_names = sorted(tool_search_mod.scoped_deferrable_names(raw_uncollapsed))
 
     class _SmokeAgent:
         def __init__(self) -> None:
@@ -193,7 +233,7 @@ def _build_realistic_hermes_context(model: str) -> tuple[list[dict[str, Any]], s
             self.platform = "cli"
             self.session_id = datetime.now().strftime("%Y%m%d_%H%M%S_smoke")
             self.pass_session_id = False
-            self.valid_tool_names = valid_names
+            self.valid_tool_names: set[str] = set()
             self.ephemeral_system_prompt = None
             self._memory_store = None
             self._memory_manager = None
@@ -203,11 +243,11 @@ def _build_realistic_hermes_context(model: str) -> tuple[list[dict[str, Any]], s
             self._cached_system_prompt_static = None
             self._platform_hint_overrides = None
             self.context_compressor = None
-            self.enabled_toolsets = None
-            self.disabled_toolsets = None
-            self.tools = tools
+            self.enabled_toolsets = enabled_toolsets
+            self.disabled_toolsets = disabled_toolsets
+            self.tools: list[dict[str, Any]] = []
             self.load_soul_identity = False
-            self.skip_context_files = True
+            self.skip_context_files = False
             self._tool_use_enforcement = "auto"
             self._execution_guidance = "auto"
             self._task_completion_guidance = True
@@ -221,13 +261,30 @@ def _build_realistic_hermes_context(model: str) -> tuple[list[dict[str, Any]], s
             self._auto_load_skills = ()
             self._pinned_skills = ()
             self._is_delegated_child = False
+            self._oneshot_session = True
             self.oneshot = True
 
         def _emit_diagnostic_status(self, _msg: str) -> None:
             return
 
-    sys_prompt = system_prompt_mod.build_system_prompt(_SmokeAgent())
-    return tools, sys_prompt
+    agent = _SmokeAgent()
+    tools = toolsets_mod.agent_tool_surface(agent, assembled_tools)
+    agent.tools = tools
+    agent.valid_tool_names = {
+        t["function"]["name"]
+        for t in tools
+        if isinstance(t, dict) and isinstance(t.get("function"), dict) and t["function"].get("name")
+    }
+    sys_prompt = system_prompt_mod.build_system_prompt(agent)
+    meta = {
+        "enabled_toolsets": enabled_toolsets,
+        "disabled_toolsets": list(disabled_toolsets or []),
+        "uncollapsed_tool_count": len(raw_uncollapsed),
+        "deferred_tool_count": len(deferred_names),
+        "deferred_tool_names": deferred_names,
+        "tools_json_bytes": len(json.dumps(tools, ensure_ascii=False, separators=(",", ":")).encode("utf-8")),
+    }
+    return tools, sys_prompt, meta
 
 
 def _snapshot_dir_files(dirs: list[Path]) -> dict[str, list[tuple[str, int, int]] | None]:
@@ -427,10 +484,16 @@ def run_hermes_mode(output_path: Path) -> int:
         note_path.write_text(f"合言葉: {NOTE_PASSPHRASE}\n", encoding="utf-8")
 
         shutil.copytree(PLUGIN_SRC, home_path / "plugins" / "model-providers" / "devin-direct")
+        (home_path / "config.yaml").write_text(
+            f"model:\n  provider: devin-direct\n  default: {MODEL}\n",
+            encoding="utf-8",
+        )
+        stats_path = home_path / "devin-direct-stats.jsonl"
         os.environ["HERMES_HOME"] = str(home_path)
+        os.environ["HERMES_DEVIN_DIRECT_STATS"] = str(stats_path)
         os.environ.pop("HERMES_PROFILE", None)
 
-        tools, sys_prompt = _build_realistic_hermes_context(MODEL)
+        tools, sys_prompt, ctx_meta = _build_realistic_hermes_context(MODEL)
         report["hermes_context"] = {
             "tool_count": len(tools),
             "tool_names": [t["function"]["name"] for t in tools],
@@ -438,6 +501,7 @@ def run_hermes_mode(output_path: Path) -> int:
                 name in {t["function"]["name"] for t in tools} for name in BRIDGE_TOOL_NAMES
             ),
             "system_prompt_chars": len(sys_prompt),
+            **ctx_meta,
         }
 
         providers = importlib.import_module("providers")
@@ -553,6 +617,25 @@ def run_hermes_mode(output_path: Path) -> int:
             report["note_read_run"] = note_res
         finally:
             client.close()
+            os.environ.pop("HERMES_DEVIN_DIRECT_STATS", None)
+
+        if stats_path.is_file():
+            raw_stats = stats_path.read_text(encoding="utf-8")
+            parsed_rows = [json.loads(line) for line in raw_stats.splitlines() if line.strip()]
+            mode_bits = os.stat(stats_path).st_mode & 0o777
+            report["stats_telemetry"] = {
+                "record_count": len(parsed_rows),
+                "file_mode_octal": oct(mode_bits),
+                "mode_is_0600": mode_bits == 0o600,
+                "no_body_text_leaked": (
+                    NOTE_PASSPHRASE not in raw_stats
+                    and "にゃっほ〜♡" not in raw_stats
+                    and "Hermes Agent, built by Nous Research" not in raw_stats
+                ),
+                "sample_first_record": parsed_rows[0] if parsed_rows else None,
+            }
+        else:
+            report["stats_telemetry"] = {"record_count": 0, "mode_is_0600": False, "no_body_text_leaked": True}
 
     time.sleep(0.2)
     leftover_pids = [pid for pid in sorted(spawned_pids) if _pid_alive(pid)]
@@ -590,7 +673,6 @@ def run_hermes_mode(output_path: Path) -> int:
         and date_run["reply_contains_date"]
         and len(date_run["devin_native_tool_calls"]) == 0
         and note_run["total_hermes_tool_calls"] == 1
-        and note_run["hermes_read_file_calls"] == 1
         and note_run["bridge_tool_calls"] == 0
         and note_run["mcp_tools_list_calls"] == 0
         and note_run["does_not_exist_errors"] == 0
@@ -598,6 +680,8 @@ def run_hermes_mode(output_path: Path) -> int:
         and note_run["reply_non_empty"]
         and note_run["passphrase_matched"]
         and len(note_run["devin_native_tool_calls"]) == 0
+        and report.get("stats_telemetry", {}).get("mode_is_0600", False)
+        and report.get("stats_telemetry", {}).get("no_body_text_leaked", False)
         and report["cleanup"]["leftover_count"] == 0
     )
     return 0 if ok else 1

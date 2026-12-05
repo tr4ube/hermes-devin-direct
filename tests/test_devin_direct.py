@@ -1183,4 +1183,311 @@ def test_live_smoke_hermes_helpers_enforce_nonempty_date_and_confined_read_file(
         assert "TOP_SECRET" not in err_text
 
 
+# --- 11. FIX-3 regression tests (opt-in stats JSONL, compact inline/MCP schemas) ----------
+
+
+def test_opt_in_stats_jsonl_records_metadata_only_with_0600_permissions(direct_module, fake_direct_devin, tmp_path, monkeypatch):
+    stats_file = tmp_path / "telemetry" / "devin-direct-stats.jsonl"
+    monkeypatch.setenv("HERMES_DEVIN_DIRECT_STATS", str(stats_file))
+
+    secret_sys = "SUPER_SECRET_SYSTEM_PROMPT_BODY_9911"
+    secret_user = 'CALL_TOOL:terminal:{"command":"echo SECRET_ARG_8822"}'
+    secret_result = "SECRET_TOOL_OUTPUT_7733"
+
+    client = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path))
+    try:
+        tools = [_sample_tool("terminal"), _sample_tool("read_file")]
+        msgs = [
+            {"role": "system", "content": secret_sys},
+            {"role": "user", "content": secret_user},
+        ]
+        r1 = client.chat.completions.create(
+            model="swe-2-1-medium",
+            messages=msgs,
+            tools=tools,
+            hermes_session_id="sess-stats-1",
+            timeout=15,
+        )
+        tc = r1.choices[0].message.tool_calls[0]
+        assert tc.function.name == "terminal"
+
+        msgs2 = [
+            *msgs,
+            {"role": "assistant", "content": r1.choices[0].message.content, "tool_calls": [tc.model_dump()]},
+            {"role": "tool", "tool_call_id": tc.id, "content": secret_result},
+        ]
+        r2 = client.chat.completions.create(
+            model="swe-2-1-medium",
+            messages=msgs2,
+            tools=tools,
+            hermes_session_id="sess-stats-1",
+            timeout=15,
+        )
+        assert r2.choices[0].finish_reason == "stop"
+    finally:
+        client.close()
+
+    assert stats_file.is_file()
+    if os.name != "nt":
+        assert (os.stat(stats_file).st_mode & 0o777) == 0o600
+
+    raw = stats_file.read_text(encoding="utf-8")
+    for forbidden in (secret_sys, secret_user, "SECRET_ARG_8822", secret_result, "Running tool...", "tool_output="):
+        assert forbidden not in raw
+
+    rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
+    assert len(rows) == 2
+    expected_keys = {
+        "tool_count",
+        "tool_names",
+        "tools_json_bytes",
+        "system_prompt_chars",
+        "mcp_instructions_bytes",
+        "initial_prompt_bytes",
+        "called_tools",
+    }
+    expected_tools_bytes = len(json.dumps(tools, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    for row in rows:
+        assert set(row.keys()) == expected_keys
+        assert row["tool_count"] == 2
+        assert row["tool_names"] == ["terminal", "read_file"]
+        assert row["tools_json_bytes"] == expected_tools_bytes
+        assert row["system_prompt_chars"] == len(secret_sys)
+        assert row["mcp_instructions_bytes"] > 0
+        assert row["initial_prompt_bytes"] > len(secret_sys)
+    assert rows[0]["called_tools"] == ["terminal"]
+    assert rows[1]["called_tools"] == []
+
+
+def test_stats_jsonl_not_created_when_env_unset(direct_module, fake_direct_devin, tmp_path, monkeypatch):
+    monkeypatch.delenv("HERMES_DEVIN_DIRECT_STATS", raising=False)
+    client = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path))
+    try:
+        r = client.chat.completions.create(
+            model="swe-2-1-medium",
+            messages=[{"role": "user", "content": "hi"}],
+            hermes_session_id="sess-no-stats",
+            timeout=15,
+        )
+        assert r.choices[0].finish_reason == "stop"
+    finally:
+        client.close()
+    assert not list(tmp_path.glob("*stats*"))
+
+
+def test_compact_inline_catalog_and_tools_list_keep_all_tools_under_truncation_budget(direct_module, fake_direct_devin):
+    # Simulate a large realistic Hermes toolset with verbose multi-KB descriptions + deferred bridge.
+    verbose_tools = []
+    for idx in range(25):
+        verbose_tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": f"alpha_tool_{idx:02d}",
+                    "description": f"Alpha tool {idx} summary.\n" + ("Verbose multi-paragraph guidance text. " * 40),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "target": {"type": "string", "description": "Long parameter explanation " * 15},
+                            "mode": {"type": "string", "enum": ["fast", "safe"], "description": "Mode details " * 15},
+                        },
+                        "required": ["target"],
+                    },
+                },
+            }
+        )
+    verbose_tools.extend(
+        [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a text file with line numbers.\n" + ("Extra prose. " * 30),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string", "description": "Path to file " * 10},
+                            "offset": {"type": "integer", "description": "Start line " * 10},
+                            "limit": {"type": "integer", "description": "Max lines " * 10},
+                        },
+                        "required": ["path"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "terminal",
+                    "description": "Run shell commands.\n" + ("Extra terminal guidance. " * 40),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "command": {"type": "string", "description": "Command string " * 15},
+                            "workdir": {"type": "string", "description": "Working directory " * 15},
+                            "timeout": {"type": "integer", "description": "Timeout seconds " * 15},
+                        },
+                        "required": ["command"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "tool_search",
+                    "description": (
+                        "Search 2 additional tools that are loaded on demand.\n\n"
+                        "Deferred tool catalog (call schemas via `tool_describe`, invoke via `tool_call`):\n"
+                        "- todo_list: Track a task list.\n"
+                        "- process_manage: Poll or kill background processes."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"queries": {"type": "array", "items": {"type": "string"}}},
+                        "required": ["queries"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "tool_describe",
+                    "description": "Load schemas for deferred tools returned by tool_search.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"names": {"type": "array", "items": {"type": "string"}}},
+                        "required": ["names"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "tool_call",
+                    "description": "Invoke deferred tools.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "calls": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {"name": {"type": "string"}, "arguments": {"type": "object"}},
+                                    "required": ["name", "arguments"],
+                                },
+                            }
+                        },
+                        "required": ["calls"],
+                    },
+                },
+            },
+        ]
+    )
+
+    manifest, _h2m, m2h, _sig = direct_module.build_tool_manifest(verbose_tools)
+    raw_list_bytes = len(json.dumps({"tools": manifest}, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    compact_list = direct_module.compact_tool_manifest(manifest)
+    compact_list_bytes = len(json.dumps({"tools": compact_list}, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+    # Raw 30-tool list is huge (>45 KB); compact tools/list stays compact (<7.5 KB) while keeping all 30 tools & schemas.
+    assert raw_list_bytes > 40000
+    assert compact_list_bytes <= 7500
+    assert [t["name"] for t in compact_list] == [t["name"] for t in manifest]
+    term_entry = next(t for t in compact_list if t["name"] == "terminal")
+    assert set(term_entry["inputSchema"]["properties"].keys()) == {"command", "workdir", "timeout"}
+    assert term_entry["inputSchema"]["required"] == ["command"]
+    desc_entry = next(t for t in compact_list if t["name"] == "tool_describe")
+    assert desc_entry["inputSchema"]["required"] == ["names"]
+
+    # End-to-end via fake Devin: both MCP initialize.instructions AND Turn-1 inline <hermes_tools_runtime> carry compact schemas.
+    client = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path))
+    try:
+        r1 = client.chat.completions.create(
+            model="swe-2-1-medium",
+            messages=[
+                {"role": "system", "content": "VERBATIM_HERMES_PROMPT_FIX3"},
+                {"role": "user", "content": 'CALL_TOOL:terminal:{"command":"date"}'},
+            ],
+            tools=verbose_tools,
+            hermes_session_id="sess-fix3-compact",
+            timeout=15,
+        )
+        assert r1.choices[0].finish_reason == "tool_calls"
+        assert r1.choices[0].message.tool_calls[0].function.name == "terminal"
+
+        ev = _events(fake_direct_devin.log)
+        mcp_init = next(e for e in ev if e.get("event") == "mcp_initialize")
+        prompt_ev = next(e for e in ev if e.get("event") == "prompt")
+
+        # MCP instructions are compact (<20 KB instead of >55 KB) and preserve tool_search's deferred catalog + all schemas.
+        instructions = mcp_init["instructions"]
+        assert len(instructions.encode("utf-8")) < 20000
+        assert "### terminal" in instructions
+        assert '"workdir":{"type":"string"}' in instructions
+        assert "- todo_list: Track a task list." in instructions
+
+        # Turn-1 prompt keeps Hermes system prompt verbatim AND embeds inline parameter signatures right above the user request.
+        prompt_text = prompt_ev["text"]
+        assert "VERBATIM_HERMES_PROMPT_FIX3" in prompt_text
+        assert "- `terminal`(command*:string, workdir:string, timeout:integer)" in prompt_text
+        assert "- `read_file`(path*:string, offset:integer, limit:integer)" in prompt_text
+        assert "- `tool_describe`(names*:array<string>)" in prompt_text
+        assert "- todo_list: Track a task list." in prompt_text
+        assert "Direct `hermes` tools" in prompt_text
+        assert "Deferred-only bridge tools" in prompt_text
+    finally:
+        client.close()
+
+
+def test_mcp_server_flushes_initialized_202_and_serves_compact_tools_list(direct_module):
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": f"t_{i:02d}",
+                "description": f"Tool {i} description.\n" + ("Extra prose " * 50),
+                "parameters": {
+                    "type": "object",
+                    "properties": {"arg": {"type": "string", "description": "Long param doc " * 20}},
+                    "required": ["arg"],
+                },
+            },
+        }
+        for i in range(25)
+    ]
+    manifest, _h2m, m2h, _sig = direct_module.build_tool_manifest(tools)
+    srv = direct_module.HermesMCPServer(manifest, m2h, on_tool_call=lambda _c: None)
+    try:
+        import urllib.request
+
+        def _post(payload: dict) -> tuple[int, dict]:
+            req = urllib.request.Request(
+                srv.url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                body = resp.read().decode("utf-8")
+                return resp.status, (json.loads(body) if body.strip() else {})
+
+        st_init, res_init = _post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        assert st_init == 200
+        assert "### t_24" in res_init["result"]["instructions"]
+        st_notif, _ = _post({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        assert st_notif == 202
+        assert srv.wait_for_handshake(timeout=1.0) is True
+
+        st_list, res_list = _post({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        assert st_list == 200
+        listed = res_list["result"]["tools"]
+        assert len(listed) == 25
+        assert listed[-1]["name"] == "t_24"
+        assert listed[-1]["inputSchema"]["required"] == ["arg"]
+        encoded = json.dumps(res_list["result"], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        assert len(encoded) <= 7500
+    finally:
+        srv.close()
+
+
+
 
