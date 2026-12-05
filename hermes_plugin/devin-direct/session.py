@@ -331,6 +331,7 @@ class DevinSession:
         self.last_used = time.monotonic()
         self.created_at = self.last_used
         self.turn_count = 0
+        self.initial_prompt_bytes = 0
         self.native_tool_calls: list[str] = []
         self.denied_permissions: list[dict[str, Any]] = []
         self.startup_timings: dict[str, float] = {}

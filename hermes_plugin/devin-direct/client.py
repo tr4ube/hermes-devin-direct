@@ -25,7 +25,13 @@ try:
         DevinRefusalError,
         DevinTimeoutError,
     )
-    from .mcp_server import DEFERRED_BRIDGE_TOOL_NAMES, MCP_SERVER_NAME, MCP_TOOL_PREFIX, build_tool_manifest
+    from .mcp_server import (
+        DEFERRED_BRIDGE_TOOL_NAMES,
+        MCP_SERVER_NAME,
+        MCP_TOOL_PREFIX,
+        build_tool_manifest,
+        format_inline_tool_catalog,
+    )
     from .session import DevinSession, _classify_acp_error
 except ImportError:
     from errors import (
@@ -35,7 +41,13 @@ except ImportError:
         DevinRefusalError,
         DevinTimeoutError,
     )
-    from mcp_server import DEFERRED_BRIDGE_TOOL_NAMES, MCP_SERVER_NAME, MCP_TOOL_PREFIX, build_tool_manifest
+    from mcp_server import (
+        DEFERRED_BRIDGE_TOOL_NAMES,
+        MCP_SERVER_NAME,
+        MCP_TOOL_PREFIX,
+        build_tool_manifest,
+        format_inline_tool_catalog,
+    )
     from session import DevinSession, _classify_acp_error
 
 logger = logging.getLogger(__name__)
@@ -45,9 +57,46 @@ DEFAULT_ARGS: tuple[str, ...] = ("acp",)
 COMMAND_ENV_VARS: tuple[str, ...] = ("HERMES_DEVIN_DIRECT_COMMAND", "HERMES_DEVIN_ACP_COMMAND", "DEVIN_CLI_PATH")
 ARGS_ENV_VAR = "HERMES_DEVIN_DIRECT_ARGS"
 IDLE_TIMEOUT_ENV_VAR = "HERMES_DEVIN_DIRECT_IDLE_TIMEOUT"
+STATS_ENV_VAR = "HERMES_DEVIN_DIRECT_STATS"
 DEFAULT_TIMEOUT_SECONDS = 300.0
 DEFAULT_IDLE_TIMEOUT_SECONDS = 300.0
 DEFAULT_MAX_SESSIONS = 8
+
+_STATS_LOCK = threading.Lock()
+
+
+def _prompt_blocks_bytes(prompt_blocks: list[dict[str, Any]]) -> int:
+    """UTF-8 byte length of serialized ACP ``session/prompt`` blocks."""
+    try:
+        return len(json.dumps(prompt_blocks, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _append_stats_record(record: dict[str, Any]) -> None:
+    """Opt-in JSONL stats logger (0600) controlled by ``HERMES_DEVIN_DIRECT_STATS``."""
+    raw_path = os.getenv(STATS_ENV_VAR, "").strip()
+    if not raw_path:
+        return
+    try:
+        path = os.path.expanduser(raw_path)
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        line = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        with _STATS_LOCK:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                if os.name != "nt" and hasattr(os, "fchmod"):
+                    try:
+                        os.fchmod(fd, 0o600)
+                    except OSError:
+                        pass
+                os.write(fd, line)
+            finally:
+                os.close(fd)
+    except Exception as exc:
+        logger.debug("Failed writing %s record: %s", STATS_ENV_VAR, exc)
 
 
 class Object(SimpleNamespace):
@@ -253,19 +302,22 @@ def _tool_content_to_mcp_blocks(content: Any) -> list[dict[str, Any]]:
     return [{"type": "text", "text": _render_text(content)}]
 
 
-def _tool_bridge_instruction(manifest: list[dict[str, Any]]) -> str:
+def _tool_bridge_instruction(
+    manifest: list[dict[str, Any]],
+    mcp_to_hermes: dict[str, str] | None = None,
+) -> str:
     if not manifest:
         return ""
     manifest_names = [item["name"] for item in manifest]
-    names = ", ".join(manifest_names)
     lines = [
         "<hermes_tools_runtime>",
-        f"All tools available to you are provided by the `{MCP_SERVER_NAME}` MCP server ({names}).",
+        f"All tools available to you are provided by the `{MCP_SERVER_NAME}` MCP server ({len(manifest)} tools).",
         "Devin built-in tools are disabled; never call or invent `exec`, `read`, `edit`, `write`, `grep`, `glob`, or `skill`.",
         (
-            f"Skip `mcp_list_tools` completely: the full, untruncated descriptions and JSON parameter schemas for every `{MCP_SERVER_NAME}` tool "
-            f"are already preloaded in the `{MCP_SERVER_NAME}` MCP server instructions above (calling `mcp_list_tools` only wastes a round-trip). "
-            f"Invoke any listed tool immediately via `mcp_call_tool` with `{{\"server_name\": \"{MCP_SERVER_NAME}\", \"tool_name\": \"<name>\", \"arguments\": {{...}}}}`."
+            f"Skip `mcp_list_tools` completely: every `{MCP_SERVER_NAME}` tool's exact parameters are listed directly below "
+            f"(and in the `{MCP_SERVER_NAME}` MCP server instructions above). "
+            f"Invoke any listed tool immediately via `mcp_call_tool` with `{{\"server_name\": \"{MCP_SERVER_NAME}\", \"tool_name\": \"<name>\", \"arguments\": {{...}}}}` "
+            "(`*` marks required parameters). Hermes runs every tool in Hermes' own working directory, not Devin's internal cwd."
         ),
     ]
     if DEFERRED_BRIDGE_TOOL_NAMES.intersection(manifest_names):
@@ -274,6 +326,9 @@ def _tool_bridge_instruction(manifest: list[dict[str, Any]]) -> str:
             "`tool_search`, `tool_describe`, and `tool_call` are ONLY for Hermes deferred/on-demand tools (such as connected app/connector tools) not listed above. "
             f"Never call `tool_describe`, `tool_search`, or `tool_call` for directly-listed tools ({direct_non_bridge}) — call them directly via `mcp_call_tool`."
         )
+    inline_catalog = format_inline_tool_catalog(manifest, mcp_to_hermes)
+    if inline_catalog:
+        lines.append(inline_catalog)
     lines.append("</hermes_tools_runtime>")
     return "\n".join(lines)
 
@@ -282,12 +337,13 @@ def build_fresh_prompt_blocks(
     system_prompt: str,
     raw_history: list[dict[str, Any]],
     manifest: list[dict[str, Any]],
+    mcp_to_hermes: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Build the initial ``session/prompt`` content blocks for a brand-new Devin session."""
     header_parts: list[str] = []
     if system_prompt:
         header_parts.append(f"<system_instructions>\n{system_prompt}\n</system_instructions>")
-    tool_note = _tool_bridge_instruction(manifest)
+    tool_note = _tool_bridge_instruction(manifest, mcp_to_hermes)
     if tool_note:
         header_parts.append(tool_note)
 
@@ -836,9 +892,47 @@ class DevinDirectClient:
 
         system_prompt, canonical_history, raw_history = extract_system_and_history(messages)
         manifest, _hermes_to_mcp, mcp_to_hermes, tools_signature = build_tool_manifest(tools)
+        tool_names = [mcp_to_hermes.get(item["name"], item["name"]) for item in manifest]
+        try:
+            tools_json_bytes = len(
+                json.dumps(tools if isinstance(tools, list) else [], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            )
+        except (TypeError, ValueError):
+            tools_json_bytes = 0
 
         session: DevinSession | None = None
         keep_session = False
+        called_tools: list[str] = []
+        native_calls_before = 0
+        stats_written = False
+
+        def _emit_stats() -> None:
+            nonlocal stats_written
+            if stats_written:
+                return
+            stats_written = True
+            if not os.getenv(STATS_ENV_VAR, "").strip():
+                return
+            mcp_instr_bytes = 0
+            initial_prompt_bytes = 0
+            new_native: list[str] = []
+            if session is not None:
+                if session.mcp_server is not None and session.mcp_server.instructions:
+                    mcp_instr_bytes = len(session.mcp_server.instructions.encode("utf-8"))
+                initial_prompt_bytes = int(getattr(session, "initial_prompt_bytes", 0) or 0)
+                new_native = list(session.native_tool_calls[native_calls_before:])
+            _append_stats_record(
+                {
+                    "tool_count": len(tool_names),
+                    "tool_names": tool_names,
+                    "tools_json_bytes": tools_json_bytes,
+                    "system_prompt_chars": len(system_prompt),
+                    "mcp_instructions_bytes": mcp_instr_bytes,
+                    "initial_prompt_bytes": initial_prompt_bytes,
+                    "called_tools": [*new_native, *called_tools],
+                }
+            )
+
         try:
             session, mode, delta_canon, delta_raw = self._acquire_session(
                 model=model,
@@ -853,6 +947,7 @@ class DevinDirectClient:
                 timeout=timeout,
                 request=request,
             )
+            native_calls_before = len(session.native_tool_calls)
 
             deadline = time.monotonic() + timeout
             chunk_id = f"chatcmpl-devin-{uuid.uuid4().hex[:12]}"
@@ -874,7 +969,8 @@ class DevinDirectClient:
                 session.synced_history.extend(delta_canon)
                 session.start_prompt(prompt_blocks)
             else:
-                prompt_blocks = build_fresh_prompt_blocks(system_prompt, raw_history, manifest)
+                prompt_blocks = build_fresh_prompt_blocks(system_prompt, raw_history, manifest, mcp_to_hermes)
+                session.initial_prompt_bytes = _prompt_blocks_bytes(prompt_blocks)
                 session.synced_history = list(canonical_history)
                 session.start_prompt(prompt_blocks)
 
@@ -928,6 +1024,7 @@ class DevinDirectClient:
                             meta = upd.get("_meta") if isinstance(upd.get("_meta"), dict) else {}
                             latest_usage = {**upd, **meta}
                     tool_calls = [call.to_openai_tool_call() for call in batch]
+                    called_tools.extend(tc["function"]["name"] for tc in tool_calls)
                     full_text = "".join(text_parts)
                     full_reasoning = "".join(reasoning_parts) or None
 
@@ -974,6 +1071,7 @@ class DevinDirectClient:
                     final_chunk._response = response
                     keep_session = not ephemeral
                     request.completed = True
+                    _emit_stats()
                     yield final_chunk
                     return
 
@@ -1025,6 +1123,7 @@ class DevinDirectClient:
                     final_chunk._response = response
                     keep_session = not ephemeral
                     request.completed = True
+                    _emit_stats()
                     yield final_chunk
                     return
 
@@ -1033,6 +1132,7 @@ class DevinDirectClient:
                         raise DevinCancelledError("Devin request cancelled.", status_code=499)
                     raise session._eof_error("session/prompt")
         finally:
+            _emit_stats()
             with self._lock:
                 self._requests.discard(request)
                 if session is not None:

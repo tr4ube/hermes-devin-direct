@@ -27,6 +27,7 @@ try:
         COMMAND_ENV_VARS,
         DEFAULT_ARGS,
         DEFAULT_COMMAND,
+        STATS_ENV_VAR,
         DevinDirectClient,
     )
     from .errors import (
@@ -45,6 +46,9 @@ try:
         MCP_SERVER_NAME,
         MCP_TOOL_PREFIX,
         build_tool_manifest,
+        compact_input_schema,
+        compact_tool_manifest,
+        format_inline_tool_catalog,
         format_tool_instructions,
     )
     from .session import BUILTIN_DENY_RULES, BUILTIN_DISABLED_TOOLS, DevinSession, build_devin_config
@@ -54,6 +58,7 @@ except ImportError:
         COMMAND_ENV_VARS,
         DEFAULT_ARGS,
         DEFAULT_COMMAND,
+        STATS_ENV_VAR,
         DevinDirectClient,
     )
     from errors import (
@@ -72,6 +77,9 @@ except ImportError:
         MCP_SERVER_NAME,
         MCP_TOOL_PREFIX,
         build_tool_manifest,
+        compact_input_schema,
+        compact_tool_manifest,
+        format_inline_tool_catalog,
         format_tool_instructions,
     )
     from session import BUILTIN_DENY_RULES, BUILTIN_DISABLED_TOOLS, DevinSession, build_devin_config

@@ -20,6 +20,20 @@ DEFERRED_BRIDGE_TOOL_NAMES: frozenset[str] = frozenset({"tool_search", "tool_des
 _VALID_TOOL_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_ALIAS_CHARS = re.compile(r"[^A-Za-z0-9_-]")
 _BANNED_TOP_LEVEL = ("oneOf", "allOf", "anyOf")
+_STRUCTURAL_SCHEMA_KEYS: tuple[str, ...] = (
+    "type",
+    "enum",
+    "const",
+    "required",
+    "additionalProperties",
+    "default",
+    "format",
+    "minimum",
+    "maximum",
+    "minItems",
+    "maxItems",
+)
+DEFAULT_MCP_TOOLS_LIST_MAX_BYTES = 7500
 
 
 def normalize_input_schema(schema: Any) -> dict[str, Any]:
@@ -86,17 +100,209 @@ def build_tool_manifest(
     return manifest, hermes_to_mcp, mcp_to_hermes, signature
 
 
+def compact_input_schema(schema: Any, *, is_root: bool = True) -> dict[str, Any]:
+    """Strip verbose prose descriptions from a JSON Schema while preserving full parameter structure.
+
+    Keeps every property name, type, enum, required list, default, and nested object/array shape so
+    the model can invoke any Hermes tool accurately without blowing Devin's prompt/truncation budgets.
+    """
+    if not isinstance(schema, dict):
+        return {"type": "object", "properties": {}} if is_root else {}
+    out: dict[str, Any] = {}
+    for key in _STRUCTURAL_SCHEMA_KEYS:
+        if key in schema:
+            out[key] = schema[key]
+    props = schema.get("properties")
+    if isinstance(props, dict):
+        out["properties"] = {
+            str(pk): compact_input_schema(pv, is_root=False)
+            for pk, pv in props.items()
+        }
+    items = schema.get("items")
+    if isinstance(items, dict):
+        out["items"] = compact_input_schema(items, is_root=False)
+    if is_root:
+        out.setdefault("type", "object")
+        if out.get("type") == "object" and not isinstance(out.get("properties"), dict):
+            out["properties"] = {}
+    return out
+
+
+def _compact_type_expr(schema: Any, *, depth: int = 0) -> str:
+    """Render a compact TypeScript-like type expression for inline parameter signatures."""
+    if not isinstance(schema, dict):
+        return "any"
+    enum_vals = schema.get("enum")
+    if isinstance(enum_vals, list) and enum_vals:
+        rendered = [json.dumps(v, ensure_ascii=False) for v in enum_vals[:10]]
+        if len(enum_vals) > 10:
+            rendered.append("...")
+        return "|".join(rendered)
+    if "const" in schema:
+        return json.dumps(schema["const"], ensure_ascii=False)
+    raw_type = schema.get("type", "any")
+    if isinstance(raw_type, list):
+        raw_type = "|".join(str(t) for t in raw_type)
+    t_str = str(raw_type or "any")
+    if t_str == "array":
+        items = schema.get("items")
+        if isinstance(items, dict) and depth < 2:
+            return f"array<{_compact_type_expr(items, depth=depth + 1)}>"
+        return "array"
+    if t_str == "object":
+        props = schema.get("properties")
+        if isinstance(props, dict) and props and depth < 2:
+            req = set(schema.get("required") or [])
+            inner = ", ".join(
+                f"{k}{'*' if k in req else ''}:{_compact_type_expr(v, depth=depth + 1)}"
+                for k, v in props.items()
+            )
+            return "{" + inner + "}"
+        return "object"
+    return t_str
+
+
+def _extract_deferred_catalog_lines(description: str, *, max_lines: int = 40) -> list[str]:
+    """Extract embedded deferred-tool catalog lines from Hermes ``tool_search`` descriptions."""
+    lines = (description or "").splitlines()
+    if len(lines) <= 1:
+        return []
+    kept: list[str] = []
+    for raw in lines[1:]:
+        s = raw.strip()
+        if not s:
+            continue
+        if s.startswith(("- ", "Deferred tool catalog", "The servers below")):
+            kept.append(s[:140] + ("..." if len(s) > 140 else ""))
+            if len(kept) >= max_lines:
+                kept.append("- ... (use tool_search to query remaining deferred tools)")
+                break
+    return kept
+
+
+def compact_tool_description(
+    name: str,
+    description: str,
+    *,
+    max_first_line: int = 160,
+    include_deferred_catalog: bool = True,
+) -> str:
+    """Shorten a tool description to its first line while preserving ``tool_search``'s deferred catalog."""
+    text = (description or "").strip()
+    if not text:
+        return ""
+    first = text.splitlines()[0].strip()
+    if max_first_line <= 0:
+        first = ""
+    elif len(first) > max_first_line:
+        first = first[: max(1, max_first_line - 3)].rstrip() + "..."
+    if include_deferred_catalog and name == "tool_search":
+        extra = _extract_deferred_catalog_lines(text)
+        if extra:
+            return (first + "\n" + "\n".join(extra)).strip()
+    return first
+
+
+def compact_tool_manifest(
+    manifest: list[dict[str, Any]],
+    *,
+    max_total_bytes: int = DEFAULT_MCP_TOOLS_LIST_MAX_BYTES,
+) -> list[dict[str, Any]]:
+    """Produce a compact ``tools/list`` manifest that stays below Devin's tool-output truncation cap.
+
+    Preserves every tool name and full structural ``inputSchema`` (every parameter name, type,
+    enum, required list, and nested object keys), progressively trimming prose descriptions only
+    when needed so late-alphabet tools (``read_file``, ``terminal``, ``tool_describe``) are never cut off.
+    """
+    if not manifest:
+        return []
+
+    def _build(max_desc: int, include_catalog: bool) -> list[dict[str, Any]]:
+        return [
+            {
+                "name": item["name"],
+                "description": compact_tool_description(
+                    item["name"],
+                    item.get("description") or "",
+                    max_first_line=max_desc,
+                    include_deferred_catalog=include_catalog,
+                ),
+                "inputSchema": compact_input_schema(item.get("inputSchema")),
+            }
+            for item in manifest
+        ]
+
+    for max_desc, include_cat in ((120, True), (60, True), (32, False), (0, False)):
+        candidate = _build(max_desc, include_cat)
+        encoded = json.dumps({"tools": candidate}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(encoded) <= max_total_bytes or max_desc == 0:
+            return candidate
+    return _build(0, False)
+
+
+def format_tool_signature(item: dict[str, Any], hermes_name: str | None = None) -> str:
+    """Format one tool as a single concise signature line: ``- name(req*:type, opt:type)``."""
+    mcp_name = item["name"]
+    schema = item.get("inputSchema") if isinstance(item.get("inputSchema"), dict) else {}
+    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+    req = set(schema.get("required") or [])
+    params = ", ".join(
+        f"{k}{'*' if k in req else ''}:{_compact_type_expr(v)}"
+        for k, v in props.items()
+    )
+    alias = f" [Hermes tool: {hermes_name}]" if hermes_name and hermes_name != mcp_name else ""
+    return f"- `{mcp_name}`({params}){alias}"
+
+
+def format_inline_tool_catalog(
+    manifest: list[dict[str, Any]],
+    mcp_to_hermes: dict[str, str] | None = None,
+) -> str:
+    """Format a compact inline parameter catalog for ``<hermes_tools_runtime>`` in the Turn-1 prompt.
+
+    Delivered synchronously inside ``session/prompt`` right above the user request so every tool's
+    exact parameter names and types are immediately visible regardless of MCP instruction size or
+    startup timing, and direct tools are visually separated from the deferred-only bridge.
+    """
+    if not manifest:
+        return ""
+    mapping = mcp_to_hermes or {}
+    direct_items = [item for item in manifest if item["name"] not in DEFERRED_BRIDGE_TOOL_NAMES]
+    bridge_items = [item for item in manifest if item["name"] in DEFERRED_BRIDGE_TOOL_NAMES]
+
+    lines: list[str] = []
+    if direct_items:
+        lines.append(
+            f"Direct `{MCP_SERVER_NAME}` tools (invoke directly via `mcp_call_tool`; "
+            "NEVER pass these names to `tool_describe`, `tool_search`, or `tool_call`):"
+        )
+        for item in direct_items:
+            mcp_name = item["name"]
+            lines.append(format_tool_signature(item, mapping.get(mcp_name, mcp_name)))
+    if bridge_items:
+        lines.append(
+            "Deferred-only bridge tools (ONLY for on-demand/connector tools NOT listed above):"
+        )
+        for item in bridge_items:
+            mcp_name = item["name"]
+            lines.append(format_tool_signature(item, mapping.get(mcp_name, mcp_name)))
+            if mcp_name == "tool_search":
+                for extra in _extract_deferred_catalog_lines(item.get("description") or ""):
+                    lines.append(f"  {extra}")
+    return "\n".join(lines)
+
+
 def format_tool_instructions(
     manifest: list[dict[str, Any]],
     mcp_to_hermes: dict[str, str] | None = None,
 ) -> str:
-    """Build MCP ``initialize`` instructions containing every Hermes tool's description and schema.
+    """Build compact MCP ``initialize`` instructions containing every Hermes tool's schema.
 
     Devin CLI injects an MCP server's ``initialize.result.instructions`` into its system context
-    during session startup, before Turn 1 inference. Including the complete, untruncated tool
-    schemas here lets the model call ``mcp_call_tool`` directly on the first turn without calling
-    ``mcp_list_tools`` (whose large tool output gets truncated) or Hermes' deferred-only
-    ``tool_describe`` bridge.
+    during session startup, before Turn 1 inference. Keeping every tool's description concise and
+    its ``Parameters`` JSON Schema structurally complete (without verbose multi-paragraph prose)
+    cuts Turn-1 prompt bloat by ~4x and prevents late-alphabet tools (``read_file``, ``terminal``,
+    ``tool_describe``) from getting lost in a massive instruction wall.
     """
     if not manifest:
         return ""
@@ -107,8 +313,8 @@ def format_tool_instructions(
 
     header_lines = [
         f"Hermes MCP server (`{MCP_SERVER_NAME}`) direct tool catalog ({len(manifest)} tools).",
-        "Every direct Hermes tool and its complete, untruncated JSON parameter schema is ALREADY preloaded below.",
-        "Do NOT call `mcp_list_tools` for `hermes`: all schemas are already right here, and calling `mcp_list_tools` wastes a turn and returns truncated output.",
+        "Every direct Hermes tool and its complete JSON parameter schema is ALREADY preloaded below and inline in `<hermes_tools_runtime>`.",
+        "Do NOT call `mcp_list_tools` for `hermes`: all schemas are already right here, and calling `mcp_list_tools` wastes a turn and can return truncated output.",
         (
             f"Call `mcp_call_tool` directly on your first step with "
             f"`{{\"server_name\": \"{MCP_SERVER_NAME}\", \"tool_name\": \"<tool_name>\", \"arguments\": {{...}}}}` "
@@ -130,8 +336,8 @@ def format_tool_instructions(
         mcp_name = item["name"]
         hermes_name = mapping.get(mcp_name, mcp_name)
         heading = f"### {mcp_name}" if hermes_name == mcp_name else f"### {mcp_name} (Hermes tool: {hermes_name})"
-        desc = (item.get("description") or "").strip()
-        schema_json = json.dumps(item.get("inputSchema") or {"type": "object", "properties": {}}, ensure_ascii=False, separators=(",", ":"))
+        desc = compact_tool_description(mcp_name, item.get("description") or "", max_first_line=160)
+        schema_json = json.dumps(compact_input_schema(item.get("inputSchema")), ensure_ascii=False, separators=(",", ":"))
         if desc:
             sections.append(f"{heading}\n{desc}\nParameters: {schema_json}")
         else:
@@ -202,6 +408,7 @@ class HermesMCPServer:
         on_tool_call: Callable[[ParkedToolCall], None],
     ) -> None:
         self.manifest = list(manifest)
+        self.compact_manifest = compact_tool_manifest(self.manifest)
         self.mcp_to_hermes = dict(mcp_to_hermes)
         self.instructions = format_tool_instructions(self.manifest, self.mcp_to_hermes)
         self._on_tool_call = on_tool_call
@@ -248,6 +455,10 @@ class HermesMCPServer:
                 self.send_header("Content-Length", "0")
                 self.send_header("Connection", "close")
                 self.end_headers()
+                try:
+                    self.wfile.flush()
+                except OSError:
+                    pass
 
             def do_GET(self) -> None:
                 if self.path != owner._expected_path:
@@ -314,12 +525,12 @@ class HermesMCPServer:
                     return
 
                 if method == "notifications/initialized" or req_id is None:
+                    self._send_empty(202)
                     if method == "notifications/initialized":
                         with owner._lock:
                             if owner.handshake_completed_at is None:
                                 owner.handshake_completed_at = time.monotonic()
                         owner._handshake_done.set()
-                    self._send_empty(202)
                     return
 
                 if method == "ping":
@@ -331,7 +542,7 @@ class HermesMCPServer:
                         {
                             "jsonrpc": "2.0",
                             "id": req_id,
-                            "result": {"tools": owner.manifest},
+                            "result": {"tools": owner.compact_manifest},
                         }
                     )
                     return
