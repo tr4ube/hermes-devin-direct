@@ -409,6 +409,17 @@ class DevinACPProfile(ProviderProfile):
         return [row["id"] for row in rows] if rows else None
 
 
+# Local compat (tr4ube, 2026-12-05): ProviderProfile on the pinned c627ec8 core predates
+# ``login_args`` (added upstream in #155246). Pass it only when the field exists; the
+# missing field only drops the Desktop sign-in card's runnable login command.
+import dataclasses as _dc
+
+_compat_kwargs: dict[str, Any] = (
+    {"login_args": LOGIN_ARGS}
+    if "login_args" in {f.name for f in _dc.fields(ProviderProfile)}
+    else {}
+)
+
 devin_acp = DevinACPProfile(
     name=PROVIDER_ID,
     aliases=("devin", "devin-subscription"),
@@ -424,7 +435,7 @@ devin_acp = DevinACPProfile(
     process_args=DEFAULT_ARGS,
     process_command_env_vars=COMMAND_ENV_VARS,
     process_args_env_var=ARGS_ENV_VAR,
-    login_args=LOGIN_ARGS,
+    **_compat_kwargs,
     fallback_models=("sonnet", "opus", "gpt", "gemini", "swe"),
 )
 
