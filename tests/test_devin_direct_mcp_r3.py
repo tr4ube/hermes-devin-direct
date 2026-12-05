@@ -876,8 +876,8 @@ def test_local_ref_to_nullable_property_preserves_full_contract(mcp_mod):
         srv.close()
 
 
-def test_paginate_tool_manifest_scales_linearly_for_large_single_tool_per_page_catalog(mcp_mod):
-    """Astra r6 Low: precomputed single-tool overhead keeps 1-tool-per-page pagination O(n)."""
+def test_paginate_tool_manifest_scales_linearly_for_large_single_tool_per_page_catalog(mcp_mod, monkeypatch):
+    """Astra r6/r7 Low: precomputed single-tool overhead keeps 1-tool-per-page pagination O(n)."""
     tools = [
         _make_tool(
             f"t_{i:04d}",
@@ -893,6 +893,63 @@ def test_paginate_tool_manifest_scales_linearly_for_large_single_tool_per_page_c
         next_cursor="1000",
     )
     tight_cap = one_tool_size + 10
+
+    # Deterministic work bound #1: overhead scan helper runs O(1) times across 1,000 pages.
+    overhead_calls = 0
+    orig_compute = mcp_mod._compute_max_single_tool_overhead
+
+    def _counting_compute(sizes):
+        nonlocal overhead_calls
+        overhead_calls += 1
+        return orig_compute(sizes)
+
+    monkeypatch.setattr(mcp_mod, "_compute_max_single_tool_overhead", _counting_compute)
     pages = mcp_mod.paginate_tool_manifest(manifest, max_total_bytes=tight_cap)
     assert len(pages) == 1000
     assert [p[0]["name"] for p in pages] == [f"t_{i:04d}" for i in range(1000)]
+    assert overhead_calls <= 2
+
+    # Deterministic work bound #2: counting item_sizes visits across all 1,000 continuation pages
+    # directly rejects any O(n^2) per-page rescan (~1,000,000 visits vs <= 4,000 linear visits).
+    class _CountingList(list):
+        def __init__(self, iterable):
+            super().__init__(iterable)
+            self.visits = 0
+
+        def __iter__(self):
+            for item in super().__iter__():
+                self.visits += 1
+                yield item
+
+        def __getitem__(self, idx):
+            self.visits += 1
+            return super().__getitem__(idx)
+
+    min_entries = mcp_mod._build_compact_entries(manifest, max_desc=0, include_catalog=False)
+    raw_sizes = [len(mcp_mod._encode_json_bytes(e)) for e in min_entries]
+    suffix = [0] * (len(raw_sizes) + 1)
+    for i in range(len(raw_sizes) - 1, -1, -1):
+        suffix[i] = suffix[i + 1] + raw_sizes[i]
+    max_overhead = orig_compute(raw_sizes)
+    counted_sizes = _CountingList(raw_sizes)
+
+    offset = 0
+    seen_pages = 0
+    while offset < len(min_entries):
+        page, next_cursor = mcp_mod._pack_tools_list_page(
+            manifest,
+            start_offset=offset,
+            max_total_bytes=tight_cap,
+            min_entries=min_entries,
+            min_item_sizes=counted_sizes,
+            min_suffix_sizes=suffix,
+            max_single_tool_overhead=max_overhead,
+        )
+        assert len(page) == 1
+        seen_pages += 1
+        if next_cursor is None:
+            break
+        offset = int(next_cursor)
+
+    assert seen_pages == 1000
+    assert counted_sizes.visits < 4 * len(min_entries)
