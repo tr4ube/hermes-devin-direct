@@ -414,11 +414,14 @@ class DevinACPProfile(ProviderProfile):
 # missing field only drops the Desktop sign-in card's runnable login command.
 import dataclasses as _dc
 
-_compat_kwargs: dict[str, Any] = (
-    {"login_args": LOGIN_ARGS}
-    if "login_args" in {f.name for f in _dc.fields(ProviderProfile)}
-    else {}
-)
+def _supports_login_args() -> bool:
+    try:
+        return "login_args" in {f.name for f in _dc.fields(ProviderProfile)}
+    except TypeError:  # a non-dataclass stand-in (tests): assume the current contract
+        return True
+
+
+_compat_kwargs: dict[str, Any] = {"login_args": LOGIN_ARGS} if _supports_login_args() else {}
 
 devin_acp = DevinACPProfile(
     name=PROVIDER_ID,
