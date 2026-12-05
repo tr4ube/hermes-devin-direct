@@ -84,14 +84,18 @@ def build_tool_manifest(
     return manifest, hermes_to_mcp, mcp_to_hermes, signature
 
 
-def map_tool_name_to_hermes(raw_name: str, mcp_to_hermes: dict[str, str]) -> str:
-    """Map an MCP or prefixed tool name back to the original Hermes tool name."""
-    bare = raw_name.removeprefix(MCP_TOOL_PREFIX)
-    if bare in mcp_to_hermes:
-        return mcp_to_hermes[bare]
+def map_tool_name_to_hermes(raw_name: str, mcp_to_hermes: dict[str, str]) -> str | None:
+    """Map a registered MCP or prefixed tool name back to the original Hermes tool name.
+
+    Returns ``None`` if ``raw_name`` is not in the session's registered tool manifest.
+    """
     if raw_name in mcp_to_hermes:
         return mcp_to_hermes[raw_name]
-    return bare
+    if raw_name.startswith(MCP_TOOL_PREFIX):
+        bare = raw_name[len(MCP_TOOL_PREFIX) :]
+        if bare in mcp_to_hermes:
+            return mcp_to_hermes[bare]
+    return None
 
 
 @dataclass(eq=False)
@@ -261,10 +265,22 @@ class HermesMCPServer:
                 if method == "tools/call":
                     params = msg.get("params") or {}
                     raw_name = str(params.get("name") or "")
+                    hermes_name = map_tool_name_to_hermes(raw_name, owner.mcp_to_hermes)
+                    if hermes_name is None:
+                        self._send_json(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": {
+                                    "code": -32602,
+                                    "message": f"Unknown tool: {raw_name}",
+                                },
+                            }
+                        )
+                        return
                     arguments = params.get("arguments")
                     if not isinstance(arguments, dict):
                         arguments = {} if arguments is None else {"value": arguments}
-                    hermes_name = map_tool_name_to_hermes(raw_name, owner.mcp_to_hermes)
                     call = ParkedToolCall(
                         call_id=f"call_devin_{uuid.uuid4().hex[:16]}",
                         hermes_name=hermes_name,

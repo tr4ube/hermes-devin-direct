@@ -126,9 +126,16 @@ def _sanitized_base_env(explicit_env: dict[str, str] | None = None) -> dict[str,
         try:
             from agent.acp_client import _build_subprocess_env
 
-            env = dict(_build_subprocess_env())
-        except Exception:
-            env = dict(os.environ)
+            built = _build_subprocess_env()
+            if not isinstance(built, dict):
+                raise TypeError(f"_build_subprocess_env returned {type(built).__name__}, expected dict")
+            env = dict(built)
+        except Exception as exc:
+            raise DevinProcessError(
+                "Refusing to start Devin CLI: failed to build sanitized subprocess environment "
+                f"via agent.acp_client._build_subprocess_env ({type(exc).__name__}: {exc}).",
+                status_code=500,
+            ) from exc
     if os.name != "nt":
         user = env.get("USER") or os.environ.get("USER") or ""
         if not user:
@@ -238,22 +245,34 @@ def _classify_acp_error(method: str, err: Any, *, command: str = "devin") -> Dev
     return DevinProcessError(f"Devin ACP {method} failed: {message}", status_code=502)
 
 
-def _is_hermes_permission_request(params: dict[str, Any], *, has_mcp: bool) -> bool:
-    if not has_mcp:
+def _is_hermes_permission_request(
+    params: dict[str, Any],
+    *,
+    registered_mcp_tools: frozenset[str] | set[str] | None = None,
+) -> bool:
+    if not registered_mcp_tools:
         return False
     tool_call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
     meta = tool_call.get("_meta") if isinstance(tool_call.get("_meta"), dict) else {}
-    inference_name = str(meta.get("cognition.ai/inferenceToolName") or "")
-    title = str(tool_call.get("title") or "")
+    inference_name = str(meta.get("cognition.ai/inferenceToolName") or "").strip()
+    param_tool_name = str(params.get("toolName") or "").strip()
     raw_input = tool_call.get("rawInput") if isinstance(tool_call.get("rawInput"), dict) else {}
-    tool_name = str(params.get("toolName") or inference_name or "")
 
-    if tool_name.startswith(MCP_TOOL_PREFIX) or inference_name.startswith(MCP_TOOL_PREFIX):
+    # Never trust display `title`; require exact match on authoritative tool name.
+    if inference_name and param_tool_name and inference_name != param_tool_name:
+        return False
+    tool_name = inference_name or param_tool_name
+    if not tool_name:
+        return False
+
+    registered_full_names = {f"{MCP_TOOL_PREFIX}{name}" for name in registered_mcp_tools}
+    if tool_name in registered_full_names:
         return True
-    if tool_name in ("mcp_list_tools", "mcp_call_tool") and raw_input.get("server_name") == MCP_SERVER_NAME:
+    if tool_name == "mcp_list_tools" and raw_input.get("server_name") == MCP_SERVER_NAME:
         return True
-    if title.startswith(MCP_TOOL_PREFIX):
-        return True
+    if tool_name == "mcp_call_tool" and raw_input.get("server_name") == MCP_SERVER_NAME:
+        called = str(raw_input.get("tool_name") or raw_input.get("name") or "").strip()
+        return called in registered_mcp_tools or called in registered_full_names
     return False
 
 
@@ -616,15 +635,23 @@ class DevinSession:
         raw_input = update.get("rawInput") if isinstance(update.get("rawInput"), dict) else {}
         if not tool_name:
             return
-        if tool_name.startswith(MCP_TOOL_PREFIX):
+        registered_full_names = {f"{MCP_TOOL_PREFIX}{name}" for name in self.mcp_to_hermes}
+        if tool_name in registered_full_names:
             return
-        if tool_name in ("mcp_list_tools", "mcp_call_tool") and raw_input.get("server_name") == MCP_SERVER_NAME:
+        if tool_name == "mcp_list_tools" and raw_input.get("server_name") == MCP_SERVER_NAME:
             return
+        if tool_name == "mcp_call_tool" and raw_input.get("server_name") == MCP_SERVER_NAME:
+            called = str(raw_input.get("tool_name") or raw_input.get("name") or "").strip()
+            if called in self.mcp_to_hermes or called in registered_full_names:
+                return
         self.native_tool_calls.append(tool_name)
 
     def _handle_server_request(self, msg_id: Any, method: str, params: dict[str, Any]) -> None:
         if method == "session/request_permission":
-            allowed = _is_hermes_permission_request(params, has_mcp=self.mcp_server is not None)
+            allowed = _is_hermes_permission_request(
+                params,
+                registered_mcp_tools=frozenset(self.mcp_to_hermes) if self.mcp_server is not None else frozenset(),
+            )
             options = params.get("options")
             if allowed:
                 option_id = _pick_permission_option(options, allow=True)
@@ -795,10 +822,10 @@ class DevinSession:
             pass
 
     def close(self) -> None:
-        if self._closed.is_set():
-            return
-        self._closed.set()
         with self._state_lock:
+            if self._closed.is_set():
+                return
+            self._closed.set()
             parked = list(self._parked_calls.values())
             self._parked_calls.clear()
             self._in_flight_prompt_id = None

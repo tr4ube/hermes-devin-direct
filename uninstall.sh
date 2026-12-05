@@ -30,6 +30,14 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+case "$provider" in
+  devin-acp|devin-direct|all) ;;
+  *)
+    printf 'Unsupported provider: %s (expected devin-acp, devin-direct, or all)\n' "$provider" >&2
+    exit 2
+    ;;
+esac
+
 remove_one() {
   local name="$1"
   local plugin_target="$hermes_root/plugins/model-providers/$name"

@@ -361,6 +361,7 @@ class _ActiveRequest:
         self.client = client
         self.cancelled = threading.Event()
         self.completed = False
+        self.hermes_session_id: str | None = None
         self.session: DevinSession | None = None
         self.stream: weakref.ref[Stream] | None = None
         self.lock = threading.Lock()
@@ -569,12 +570,23 @@ class DevinDirectClient:
         with self._lock:
             return [s for s in self._sessions if s.alive()]
 
-    def cancel(self) -> None:
-        """Cancel all in-flight requests and terminate their process trees immediately."""
+    def cancel(self, hermes_session_id: str | None = None) -> None:
+        """Cancel in-flight requests and parked turns, terminating their process trees immediately."""
         with self._lock:
             requests = tuple(self._requests)
+            parked_sessions = [
+                s
+                for s in self._sessions
+                if s.is_parked and (hermes_session_id is None or s.hermes_session_id == hermes_session_id)
+            ]
+            for s in parked_sessions:
+                self._sessions.remove(s)
         for req in requests:
-            req.cancel()
+            if hermes_session_id is None or req.hermes_session_id == hermes_session_id:
+                req.cancel()
+        for session in parked_sessions:
+            session.send_cancel_best_effort()
+            session.close()
 
     def close(self) -> None:
         """Terminate every active and idle Devin session owned by this client."""
@@ -642,10 +654,37 @@ class DevinDirectClient:
         mcp_to_hermes: dict[str, str],
         tools_signature: str,
         hermes_session_id: str | None,
+        ephemeral: bool,
         timeout: float,
         request: _ActiveRequest,
     ) -> tuple[DevinSession, str, list[tuple[Any, ...]], list[dict[str, Any]]]:
-        """Match an existing live session by exact history prefix, or spawn a fresh one."""
+        """Match a persistent session by ``hermes_session_id`` and history prefix, or spawn a fresh one.
+
+        Requests without ``hermes_session_id`` (or marked ``hermes_auxiliary``) are ephemeral:
+        they never reuse or evict existing sessions and are closed immediately upon completion.
+        """
+        if ephemeral:
+            if request.cancelled.is_set():
+                raise DevinCancelledError("Devin request cancelled.", status_code=499)
+            new_session = DevinSession(
+                command=self._command,
+                base_args=self._base_args,
+                model=model,
+                system_prompt=system_prompt,
+                tools_manifest=tools_manifest,
+                mcp_to_hermes=mcp_to_hermes,
+                tools_signature=tools_signature,
+                hermes_session_id=None,
+                explicit_env=self._explicit_env,
+                startup_timeout=min(timeout, 60.0),
+            )
+            new_session.in_use = True
+            new_session.last_used = time.monotonic()
+            with self._lock:
+                self._sessions.append(new_session)
+            request.attach(new_session)
+            return new_session, "fresh", canonical_history, raw_history
+
         evicted: list[DevinSession] = []
         matched: DevinSession | None = None
         mode = "fresh"
@@ -666,12 +705,9 @@ class DevinDirectClient:
             for s in self._sessions:
                 if s.in_use:
                     continue
-                if s.model != model or s.system_prompt != system_prompt or s.tools_signature != tools_signature:
+                if s.hermes_session_id != hermes_session_id:
                     continue
-                if hermes_session_id is not None:
-                    if s.hermes_session_id != hermes_session_id:
-                        continue
-                elif s.hermes_session_id is not None:
+                if s.model != model or s.system_prompt != system_prompt or s.tools_signature != tools_signature:
                     continue
                 synced_len = len(s.synced_history)
                 if synced_len == 0 or len(canonical_history) <= synced_len:
@@ -705,28 +741,20 @@ class DevinDirectClient:
                 matched.in_use = True
                 matched.last_used = time.monotonic()
             else:
-                # Reclaim stale diverged sessions for the same Hermes session or abandoned parked calls.
+                # Reclaim stale diverged sessions ONLY for this exact hermes_session_id.
                 remaining: list[DevinSession] = []
-                first_msg = canonical_history[0] if canonical_history else None
                 for s in self._sessions:
-                    if not s.in_use and hermes_session_id is not None and s.hermes_session_id == hermes_session_id:
-                        evicted.append(s)
-                    elif (
-                        not s.in_use
-                        and s.is_parked
-                        and s.system_prompt == system_prompt
-                        and s.synced_history
-                        and s.synced_history[0] == first_msg
-                    ):
+                    if not s.in_use and s.hermes_session_id == hermes_session_id:
                         evicted.append(s)
                     else:
                         remaining.append(s)
-                # Enforce max_sessions by evicting oldest idle sessions.
-                while len(remaining) >= self._max_sessions:
-                    idle_candidates = [s for s in remaining if not s.in_use]
+                # Enforce max_sessions across persistent sessions, preferring non-parked oldest first.
+                while sum(1 for s in remaining if s.hermes_session_id is not None) >= self._max_sessions:
+                    idle_candidates = [s for s in remaining if not s.in_use and s.hermes_session_id is not None]
                     if not idle_candidates:
                         break
-                    oldest = min(idle_candidates, key=lambda s: s.last_used)
+                    non_parked = [s for s in idle_candidates if not s.is_parked]
+                    oldest = min(non_parked or idle_candidates, key=lambda s: s.last_used)
                     remaining.remove(oldest)
                     evicted.append(oldest)
                 self._sessions = remaining
@@ -789,7 +817,11 @@ class DevinDirectClient:
         hermes_session_id = kwargs.get("hermes_session_id")
         if not isinstance(hermes_session_id, str) or not hermes_session_id.strip():
             hermes_session_id = None
+        else:
+            hermes_session_id = hermes_session_id.strip()
+        request.hermes_session_id = hermes_session_id
         hermes_auxiliary = bool(kwargs.get("hermes_auxiliary", False))
+        ephemeral = hermes_session_id is None or hermes_auxiliary
 
         system_prompt, canonical_history, raw_history = extract_system_and_history(messages)
         manifest, _hermes_to_mcp, mcp_to_hermes, tools_signature = build_tool_manifest(tools)
@@ -806,6 +838,7 @@ class DevinDirectClient:
                 mcp_to_hermes=mcp_to_hermes,
                 tools_signature=tools_signature,
                 hermes_session_id=hermes_session_id,
+                ephemeral=ephemeral,
                 timeout=timeout,
                 request=request,
             )
@@ -928,7 +961,7 @@ class DevinDirectClient:
                         chunk_id=chunk_id,
                     )
                     final_chunk._response = response
-                    keep_session = True
+                    keep_session = not ephemeral
                     request.completed = True
                     yield final_chunk
                     return
@@ -979,7 +1012,7 @@ class DevinDirectClient:
                         chunk_id=chunk_id,
                     )
                     final_chunk._response = response
-                    keep_session = not hermes_auxiliary
+                    keep_session = not ephemeral
                     request.completed = True
                     yield final_chunk
                     return
