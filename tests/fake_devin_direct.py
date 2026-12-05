@@ -1,0 +1,451 @@
+#!/usr/bin/env python3
+"""Rich fake Devin CLI for testing ``hermes_plugin/devin-direct``.
+
+Supports:
+- ``devin [--config <cfg>] acp [--process-model in-process] [--model <m>]``
+- ``devin auth status`` / ``devin models list [--format json]``
+- Real HTTP MCP client calls (``server/discover``, ``initialize``, ``notifications/initialized``,
+  ``tools/list``, ``tools/call``) against the loopback URL passed in ``session/new``.
+- Scenarios driven by prompt keywords:
+  - ``CALL_TOOL:<name>:<json_args>`` -> invokes ``tools/list`` then ``tools/call`` on the
+    loopback HTTP MCP server, blocks for the parked result, then emits the final text.
+  - ``CALL_TWO_TOOLS:<n1>:<n2>`` -> invokes two MCP tools sequentially inside ONE ``session/prompt``.
+  - ``ASK_BUILTIN_EXEC`` -> sends ``session/request_permission`` for ``exec`` and ``fs/read_text_file``
+    and reports the host's decision in its answer.
+  - ``SPAWN_CHILD_AND_HANG:<pidfile>`` -> spawns a long-running child process, writes its PID to
+    ``<pidfile>``, emits one thought chunk, and blocks until killed (for process-tree cancel tests).
+  - ``STREAM_CHUNKS`` -> streams multiple thought + text chunks incrementally.
+  - ``TRIGGER_REFUSAL`` -> completes with ``stopReason: "refusal"``.
+  - ``TRIGGER_RATE_LIMIT`` -> returns JSON-RPC error indicating rate limit.
+  - ``SLEEP:<seconds>`` -> sleeps before replying (for timeout / concurrency tests).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+
+MODELS = {
+    "families": [
+        {
+            "family_uid": "swe-2.1",
+            "family_label": "SWE-2.1",
+            "slug": "swe-2.1",
+            "aliases": ["swe"],
+            "variants": [
+                {"model_uid": "swe-2-1", "label": "SWE-2.1"},
+                {"model_uid": "swe-2-1-low", "label": "SWE-2.1 Low"},
+                {"model_uid": "swe-2-1-medium", "label": "SWE-2.1 Medium"},
+                {"model_uid": "swe-2-1-high", "label": "SWE-2.1 High"},
+            ],
+        }
+    ]
+}
+
+
+def _logged_in() -> bool:
+    return os.environ.get("FAKE_DEVIN_LOGGED_IN", "1") == "1"
+
+
+def _log(entry: dict) -> None:
+    path = os.environ.get("FAKE_DEVIN_LOG")
+    if path:
+        entry = {"pid": os.getpid(), **entry}
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry) + "\n")
+
+
+def _send(msg: dict) -> None:
+    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.flush()
+
+
+def _mcp_post(url: str, payload: dict) -> dict:
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        raw = resp.read().decode("utf-8")
+        return json.loads(raw) if raw.strip() else {"http_status": resp.status}
+
+
+def _mcp_handshake(url: str) -> list[dict]:
+    _mcp_post(url, {"jsonrpc": "2.0", "id": 0, "method": "server/discover", "params": {}})
+    _mcp_post(
+        url,
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "fake-rmcp", "version": "1"}},
+        },
+    )
+    _mcp_post(url, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+    listed = _mcp_post(url, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+    return (listed.get("result") or {}).get("tools") or []
+
+
+def _parse_flag(argv: list[str], flag: str) -> str:
+    if flag in argv:
+        idx = argv.index(flag)
+        if idx + 1 < len(argv):
+            return argv[idx + 1]
+    return ""
+
+
+def _acp(argv: list[str]) -> int:
+    model = _parse_flag(argv, "--model") or "swe-2-1-medium"
+    cfg_path = _parse_flag(argv, "--config")
+    cfg_data = None
+    if cfg_path and os.path.isfile(cfg_path):
+        with open(cfg_path, encoding="utf-8") as fh:
+            cfg_data = json.load(fh)
+    _log(
+        {
+            "event": "spawn",
+            "argv": argv,
+            "model": model,
+            "config": cfg_data,
+            "has_gh_token": "GH_TOKEN" in os.environ,
+            "cwd": os.getcwd(),
+            "home": os.environ.get("HOME"),
+            "xdg_config_home": os.environ.get("XDG_CONFIG_HOME"),
+            "xdg_data_home": os.environ.get("XDG_DATA_HOME"),
+        }
+    )
+
+    session_id = f"fake-sess-{os.getpid()}"
+    mcp_url = ""
+    mcp_tools: list[dict] = []
+    prompt_idx = 0
+    server_req_id = 1000
+
+    for line in sys.stdin:
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        method, req_id, params = msg.get("method"), msg.get("id"), msg.get("params") or {}
+        if method == "initialize":
+            _log({"event": "initialize", "clientCapabilities": params.get("clientCapabilities")})
+            _send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": 1,
+                        "agentCapabilities": {
+                            "mcpCapabilities": {"http": True, "sse": True},
+                            "promptCapabilities": {"image": True},
+                        },
+                    },
+                }
+            )
+        elif method == "session/new":
+            servers = params.get("mcpServers") or []
+            for srv in servers:
+                if isinstance(srv, dict) and srv.get("name") == "hermes" and srv.get("url"):
+                    mcp_url = str(srv["url"])
+            _log({"event": "session_new", "mcp_servers": servers})
+            _send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "sessionId": session_id,
+                        "configOptions": [
+                            {
+                                "id": "model",
+                                "category": "model",
+                                "currentValue": model,
+                                "options": [{"value": m, "name": m} for m in ("swe-2-1", "swe-2-1-low", "swe-2-1-medium", "swe-2-1-high")],
+                            }
+                        ],
+                    },
+                }
+            )
+        elif method == "session/set_config_option":
+            model = str(params.get("value") or model)
+            _send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+        elif method == "session/prompt":
+            prompt_idx += 1
+            blocks = params.get("prompt") or []
+            prompt_text = "\n".join(str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
+            image_count = sum(1 for b in blocks if isinstance(b, dict) and b.get("type") == "image")
+            _log(
+                {
+                    "event": "prompt",
+                    "turn": prompt_idx,
+                    "model": model,
+                    "text": prompt_text,
+                    "image_count": image_count,
+                }
+            )
+            if not _logged_in():
+                _send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": "Please log in to use Devin."}})
+                continue
+
+            if "TRIGGER_RATE_LIMIT" in prompt_text:
+                _send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32001, "message": "Rate limit exceeded; try again later."}})
+                continue
+
+            if "TRIGGER_REFUSAL" in prompt_text:
+                _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Cannot comply with request."}},
+                        },
+                    }
+                )
+                _send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "refusal"}})
+                continue
+
+            if "SLEEP:" in prompt_text:
+                sec_str = prompt_text.split("SLEEP:", 1)[1].split()[0]
+                time.sleep(float(sec_str))
+
+            if "SPAWN_CHILD_AND_HANG:" in prompt_text:
+                pidfile = prompt_text.split("SPAWN_CHILD_AND_HANG:", 1)[1].split()[0]
+                child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+                with open(pidfile, "w", encoding="utf-8") as fh:
+                    fh.write(f"{os.getpid()},{child.pid}\n")
+                _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "hanging..."}},
+                        },
+                    }
+                )
+                time.sleep(60)
+                continue
+
+            if "ASK_BUILTIN_EXEC" in prompt_text:
+                server_req_id += 1
+                perm_id = server_req_id
+                _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": perm_id,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": session_id,
+                            "toolCall": {
+                                "toolCallId": "exec:0#abc",
+                                "title": "exec",
+                                "rawInput": {"command": "whoami"},
+                                "_meta": {"cognition.ai/inferenceToolName": "exec"},
+                            },
+                            "options": [
+                                {"optionId": "allow_once", "kind": "allow_once"},
+                                {"optionId": "reject_once", "kind": "reject_once"},
+                            ],
+                        },
+                    }
+                )
+                perm_resp = json.loads(sys.stdin.readline())
+                server_req_id += 1
+                fs_id = server_req_id
+                _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": fs_id,
+                        "method": "fs/read_text_file",
+                        "params": {"path": "/etc/passwd"},
+                    }
+                )
+                fs_resp = json.loads(sys.stdin.readline())
+                _log({"event": "builtin_responses", "perm": perm_resp, "fs": fs_resp})
+                _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": f"perm={perm_resp.get('result')} fs_err={'error' in fs_resp}"},
+                            },
+                        },
+                    }
+                )
+                _send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+                continue
+
+            if "CALL_TWO_TOOLS:" in prompt_text and mcp_url:
+                spec = prompt_text.split("CALL_TWO_TOOLS:", 1)[1].split()[0]
+                t1, t2 = spec.split(":", 1)
+                if not mcp_tools:
+                    mcp_tools = _mcp_handshake(mcp_url)
+                r1 = _mcp_post(mcp_url, {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": t1, "arguments": {"step": 1}}})
+                r2 = _mcp_post(mcp_url, {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": t2, "arguments": {"step": 2}}})
+                txt1 = ((r1.get("result") or {}).get("content") or [{}])[0].get("text", "")
+                txt2 = ((r2.get("result") or {}).get("content") or [{}])[0].get("text", "")
+                _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"both:{txt1}+{txt2}"}},
+                        },
+                    }
+                )
+                _send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 50, "outputTokens": 10, "totalTokens": 60}}})
+                continue
+
+            if "CALL_TOOL:" in prompt_text and mcp_url:
+                tail = prompt_text.split("CALL_TOOL:", 1)[1].splitlines()[0].strip()
+                tool_name, _, args_raw = tail.partition(":")
+                args = json.loads(args_raw) if args_raw else {}
+                if not mcp_tools:
+                    mcp_tools = _mcp_handshake(mcp_url)
+                # Pick matching MCP name (including hashed aliases)
+                chosen = tool_name
+                if not any(t["name"] == tool_name for t in mcp_tools) and mcp_tools:
+                    chosen = mcp_tools[0]["name"]
+                _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": f"calling {chosen}"}},
+                        },
+                    }
+                )
+                _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Running tool..."}},
+                        },
+                    }
+                )
+                tool_resp = _mcp_post(
+                    mcp_url,
+                    {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": chosen, "arguments": args}},
+                )
+                res_text = ((tool_resp.get("result") or {}).get("content") or [{}])[0].get("text", "")
+                _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"tool_output={res_text}"}},
+                        },
+                    }
+                )
+                _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "stopReason": "end_turn",
+                            "usage": {"inputTokens": 100, "outputTokens": 20, "totalTokens": 120, "cachedReadTokens": 80},
+                        },
+                    }
+                )
+                continue
+
+            if "STREAM_CHUNKS" in prompt_text:
+                for thought in ("think-1 ", "think-2"):
+                    _send(
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": session_id,
+                                "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": thought}},
+                            },
+                        }
+                    )
+                    time.sleep(0.02)
+                for chunk in ("hello ", "streamed ", "world"):
+                    _send(
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": session_id,
+                                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": chunk}},
+                            },
+                        }
+                    )
+                    time.sleep(0.02)
+                _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"stopReason": "end_turn", "usage": {"inputTokens": 30, "outputTokens": 15, "totalTokens": 45}},
+                    }
+                )
+                continue
+
+            reply = f"pid={os.getpid()} turn={prompt_idx} model={model} imgs={image_count} echo={prompt_text.splitlines()[-1]}"
+            _send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}},
+                    },
+                }
+            )
+            _send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "stopReason": "end_turn",
+                        "usage": {"inputTokens": 40, "outputTokens": 12, "totalTokens": 52, "cachedReadTokens": 32 if prompt_idx > 1 else 0},
+                    },
+                }
+            )
+        elif req_id is not None:
+            _send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"unknown method {method}"}})
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    _log({"event": "cli", "argv": argv, "has_gh_token": "GH_TOKEN" in os.environ})
+    if argv[:2] == ["auth", "status"]:
+        if _logged_in():
+            sys.stdout.write("Logged in as tester@example.com\n")
+        else:
+            sys.stdout.write("Not logged in.\nRun `devin auth login` to authenticate.\n")
+        return 0
+    if argv[:2] == ["models", "list"]:
+        if not _logged_in():
+            sys.stdout.write("Error: Not logged in. Run `devin auth login` to authenticate.\n")
+            return 0
+        if "json" in argv:
+            sys.stdout.write(json.dumps(MODELS) + "\n")
+        else:
+            sys.stdout.write("SWE-2.1 (swe-2.1)\n  swe-2-1-medium  SWE-2.1 Medium\n")
+        return 0
+    if "acp" in argv:
+        return _acp(argv)
+    sys.stderr.write(f"fake_devin_direct: unsupported argv {argv!r}\n")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

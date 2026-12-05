@@ -1,0 +1,695 @@
+"""Comprehensive tests for ``hermes_plugin/devin-direct`` using ``tests/fake_devin_direct.py``."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import types
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DIRECT_PLUGIN_DIR = REPO_ROOT / "hermes_plugin" / "devin-direct"
+ACP_PLUGIN_DIR = REPO_ROOT / "hermes_plugin" / "devin-acp"
+FAKE_DEVIN_DIRECT = Path(__file__).resolve().parent / "fake_devin_direct.py"
+
+
+def _load_direct_plugin(module_name: str = "devin_direct_under_test"):
+    spec = importlib.util.spec_from_file_location(
+        module_name,
+        DIRECT_PLUGIN_DIR / "__init__.py",
+        submodule_search_locations=[str(DIRECT_PLUGIN_DIR)],
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def direct_module(monkeypatch):
+    from tests.conftest import StrictProviderProfile
+
+    registered = []
+    providers = types.ModuleType("providers")
+    providers.register_provider = registered.append
+    providers_base = types.ModuleType("providers.base")
+
+    class DirectStandInProfile(StrictProviderProfile):
+        def __init__(self, **settings):
+            classify = settings.pop("classify_api_error", None)
+            super().__init__(**settings)
+            self.classify_api_error = classify
+
+    providers_base.ProviderProfile = DirectStandInProfile
+    agent = types.ModuleType("agent")
+    acp_client = types.ModuleType("agent.acp_client")
+    acp_client._build_subprocess_env = lambda: {k: v for k, v in os.environ.items() if k != "GH_TOKEN"}
+    monkeypatch.setitem(sys.modules, "providers", providers)
+    monkeypatch.setitem(sys.modules, "providers.base", providers_base)
+    monkeypatch.setitem(sys.modules, "agent", agent)
+    monkeypatch.setitem(sys.modules, "agent.acp_client", acp_client)
+    for var in ("HERMES_DEVIN_DIRECT_COMMAND", "HERMES_DEVIN_ACP_COMMAND", "DEVIN_CLI_PATH", "HERMES_DEVIN_DIRECT_ARGS"):
+        monkeypatch.delenv(var, raising=False)
+    for mod in [k for k in list(sys.modules) if k.startswith("devin_direct_under_test")]:
+        sys.modules.pop(mod, None)
+    module = _load_direct_plugin()
+    module.registered_profiles = registered
+    yield module
+    for mod in [k for k in list(sys.modules) if k.startswith("devin_direct_under_test")]:
+        sys.modules.pop(mod, None)
+
+
+@pytest.fixture
+def fake_direct_devin(tmp_path, monkeypatch):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "fake-devin-direct.log"
+    script = bin_dir / "devin"
+    script.write_text(f'#!/usr/bin/env bash\nexec "{sys.executable}" "{FAKE_DEVIN_DIRECT}" "$@"\n')
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("FAKE_DEVIN_LOG", str(log))
+    monkeypatch.setenv("FAKE_DEVIN_LOGGED_IN", "1")
+    for var in ("HERMES_DEVIN_DIRECT_COMMAND", "HERMES_DEVIN_ACP_COMMAND", "DEVIN_CLI_PATH", "HERMES_DEVIN_DIRECT_ARGS"):
+        monkeypatch.delenv(var, raising=False)
+    return types.SimpleNamespace(path=script, log=log)
+
+
+def _events(log_path: Path) -> list[dict]:
+    if not log_path.exists():
+        return []
+    return [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _sample_tool(name: str = "terminal") -> dict:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": "Execute a command in Hermes.",
+            "parameters": {
+                "type": "object",
+                "properties": {"command": {"type": "string"}},
+                "required": ["command"],
+            },
+        },
+    }
+
+
+# --- 1. Parked MCP tool calls & original name mapping -------------------------------------
+
+
+def test_mcp_tool_call_parks_turn_and_resumes_same_turn(direct_module, fake_direct_devin):
+    client = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path))
+    try:
+        tools = [_sample_tool("terminal")]
+        msgs = [
+            {"role": "system", "content": "You are Hermes."},
+            {"role": "user", "content": 'CALL_TOOL:terminal:{"command":"date"}'},
+        ]
+        r1 = client.chat.completions.create(model="swe-2-1-medium", messages=msgs, tools=tools, timeout=15)
+        assert r1.choices[0].finish_reason == "tool_calls"
+        assert r1.choices[0].message.content == "Running tool..."
+        assert r1.choices[0].message.reasoning_content == "calling terminal"
+        tcs = r1.choices[0].message.tool_calls
+        assert len(tcs) == 1
+        assert tcs[0].function.name == "terminal"
+        assert json.loads(tcs[0].function.arguments) == {"command": "date"}
+        call_id = tcs[0].id
+
+        # Deliver tool result -> resumes the EXACT same parked turn and same process!
+        msgs2 = [
+            *msgs,
+            {
+                "role": "assistant",
+                "content": r1.choices[0].message.content,
+                "tool_calls": [
+                    {"id": call_id, "type": "function", "function": {"name": "terminal", "arguments": tcs[0].function.arguments}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": call_id, "content": "Sat Dec 5 23:10:00 JST 2026"},
+        ]
+        r2 = client.chat.completions.create(model="swe-2-1-medium", messages=msgs2, tools=tools, timeout=15)
+        assert r2.choices[0].finish_reason == "stop"
+        assert r2.choices[0].message.content == "tool_output=Sat Dec 5 23:10:00 JST 2026"
+        assert r2.usage.prompt_tokens_details.cached_tokens == 80
+
+        ev = _events(fake_direct_devin.log)
+        spawns = [e for e in ev if e.get("event") == "spawn"]
+        prompts = [e for e in ev if e.get("event") == "prompt"]
+        assert len(spawns) == 1
+        assert len(prompts) == 1  # Same Devin turn! No second session/prompt was sent!
+    finally:
+        client.close()
+
+
+def test_long_tool_name_aliases_and_maps_back_to_original_name(direct_module, fake_direct_devin):
+    long_name = "very_long_hermes_tool_name_that_exceeds_fifty_characters_easily"
+    assert len(long_name) > 50
+    manifest, h2m, m2h, _sig = direct_module.build_tool_manifest([_sample_tool(long_name)])
+    assert len(manifest[0]["name"]) <= 50
+    assert m2h[h2m[long_name]] == long_name
+
+    client = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path))
+    try:
+        tools = [_sample_tool(long_name)]
+        msgs = [{"role": "user", "content": f'CALL_TOOL:{long_name}:{{"command":"echo ok"}}'}]
+        r1 = client.chat.completions.create(model="swe-2-1-medium", messages=msgs, tools=tools, timeout=15)
+        assert r1.choices[0].finish_reason == "tool_calls"
+        tc = r1.choices[0].message.tool_calls[0]
+        assert tc.function.name == long_name  # Mapped back from alias to original Hermes name!
+
+        msgs2 = [
+            *msgs,
+            {"role": "assistant", "content": r1.choices[0].message.content, "tool_calls": [tc.model_dump()]},
+            {"role": "tool", "tool_call_id": tc.id, "content": "ok"},
+        ]
+        r2 = client.chat.completions.create(model="swe-2-1-medium", messages=msgs2, tools=tools, timeout=15)
+        assert r2.choices[0].message.content == "tool_output=ok"
+    finally:
+        client.close()
+
+
+def test_two_sequential_mcp_calls_inside_single_turn(direct_module, fake_direct_devin):
+    client = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path))
+    try:
+        tools = [_sample_tool("tool_a"), _sample_tool("tool_b")]
+        msgs = [{"role": "user", "content": "CALL_TWO_TOOLS:tool_a:tool_b"}]
+
+        r1 = client.chat.completions.create(model="swe-2-1-medium", messages=msgs, tools=tools, timeout=15)
+        assert r1.choices[0].finish_reason == "tool_calls"
+        tc1 = r1.choices[0].message.tool_calls[0]
+        assert tc1.function.name == "tool_a"
+
+        msgs.extend([
+            {"role": "assistant", "content": r1.choices[0].message.content, "tool_calls": [tc1.model_dump()]},
+            {"role": "tool", "tool_call_id": tc1.id, "content": "A_RES"},
+        ])
+        r2 = client.chat.completions.create(model="swe-2-1-medium", messages=msgs, tools=tools, timeout=15)
+        assert r2.choices[0].finish_reason == "tool_calls"
+        tc2 = r2.choices[0].message.tool_calls[0]
+        assert tc2.function.name == "tool_b"
+
+        msgs.extend([
+            {"role": "assistant", "content": r2.choices[0].message.content, "tool_calls": [tc2.model_dump()]},
+            {"role": "tool", "tool_call_id": tc2.id, "content": "B_RES"},
+        ])
+        r3 = client.chat.completions.create(model="swe-2-1-medium", messages=msgs, tools=tools, timeout=15)
+        assert r3.choices[0].finish_reason == "stop"
+        assert r3.choices[0].message.content == "both:A_RES+B_RES"
+
+        prompts = [e for e in _events(fake_direct_devin.log) if e.get("event") == "prompt"]
+        assert len(prompts) == 1  # All inside one single Devin turn!
+    finally:
+        client.close()
+
+
+# --- 2. Persistent session, delta-only Turn 2, rebuild on history change ------------------
+
+
+def test_second_turn_reuses_same_process_and_sends_only_delta(direct_module, fake_direct_devin):
+    client = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path))
+    try:
+        sys_msg = {"role": "system", "content": "UNIQUE_SYSTEM_PROMPT_MARKER"}
+        u1 = {"role": "user", "content": "first message"}
+        r1 = client.chat.completions.create(model="swe-2-1-medium", messages=[sys_msg, u1], timeout=15)
+        a1 = {"role": "assistant", "content": r1.choices[0].message.content}
+
+        u2 = {"role": "user", "content": "second message"}
+        r2 = client.chat.completions.create(model="swe-2-1-medium", messages=[sys_msg, u1, a1, u2], timeout=15)
+        assert "turn=2" in r2.choices[0].message.content
+
+        ev = _events(fake_direct_devin.log)
+        spawns = [e for e in ev if e.get("event") == "spawn"]
+        prompts = [e for e in ev if e.get("event") == "prompt"]
+        assert len(spawns) == 1
+        assert len(prompts) == 2
+        assert prompts[0]["pid"] == prompts[1]["pid"]
+        assert "UNIQUE_SYSTEM_PROMPT_MARKER" in prompts[0]["text"]
+        assert "UNIQUE_SYSTEM_PROMPT_MARKER" not in prompts[1]["text"]
+        assert "first message" not in prompts[1]["text"]
+        assert prompts[1]["text"].strip() == "second message"
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("change_kind", ["history_edit", "compaction", "model_change", "system_change"])
+def test_rebuilds_session_when_history_model_or_system_changes(direct_module, fake_direct_devin, change_kind):
+    client = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path))
+    try:
+        sys_msg = {"role": "system", "content": "SYS_A"}
+        u1 = {"role": "user", "content": "hello"}
+        r1 = client.chat.completions.create(
+            model="swe-2-1-medium", messages=[sys_msg, u1], hermes_session_id="conv-1", timeout=15
+        )
+        a1 = {"role": "assistant", "content": r1.choices[0].message.content}
+        first_pid = client.active_sessions()[0].pid
+
+        if change_kind == "history_edit":
+            next_msgs = [sys_msg, {"role": "user", "content": "hello EDITED"}, a1, {"role": "user", "content": "next"}]
+            next_model = "swe-2-1-medium"
+        elif change_kind == "compaction":
+            next_msgs = [sys_msg, {"role": "user", "content": "[Compacted summary]"}, {"role": "user", "content": "next"}]
+            next_model = "swe-2-1-medium"
+        elif change_kind == "model_change":
+            next_msgs = [sys_msg, u1, a1, {"role": "user", "content": "next"}]
+            next_model = "swe-2-1-high"
+        else:
+            next_msgs = [{"role": "system", "content": "SYS_B"}, u1, a1, {"role": "user", "content": "next"}]
+            next_model = "swe-2-1-medium"
+
+        r2 = client.chat.completions.create(
+            model=next_model, messages=next_msgs, hermes_session_id="conv-1", timeout=15
+        )
+        assert "turn=1" in r2.choices[0].message.content
+        second_pid = client.active_sessions()[0].pid
+        assert second_pid != first_pid
+        # Old session for conv-1 was closed cleanly.
+        assert len(client.active_sessions()) == 1
+        assert not _pid_alive(first_pid)
+    finally:
+        client.close()
+
+
+# --- 3. Cancellation kills entire process tree & idle timeout cleanup ----------------------
+
+
+def test_cancel_kills_entire_process_tree(direct_module, fake_direct_devin, tmp_path):
+    pidfile = tmp_path / "pids.txt"
+    client = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path))
+    errors: list[BaseException] = []
+
+    def _run():
+        try:
+            client.chat.completions.create(
+                model="swe-2-1-medium",
+                messages=[{"role": "user", "content": f"SPAWN_CHILD_AND_HANG:{pidfile}"}],
+                timeout=30,
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=_run)
+    worker.start()
+
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline and (not pidfile.exists() or not pidfile.read_text().strip()):
+        time.sleep(0.05)
+    assert pidfile.exists()
+    parent_pid, child_pid = (int(x) for x in pidfile.read_text().strip().split(","))
+    assert _pid_alive(parent_pid) and _pid_alive(child_pid)
+
+    client.cancel()
+    worker.join(timeout=5.0)
+    assert not worker.is_alive()
+    assert errors and isinstance(errors[0], direct_module.DevinCancelledError)
+    assert errors[0].status_code == 499
+
+    # Both parent AND grandchild must be gone!
+    time.sleep(0.15)
+    assert not _pid_alive(parent_pid)
+    assert not _pid_alive(child_pid)
+    client.close()
+
+
+def test_idle_timeout_reaps_abandoned_session(direct_module, fake_direct_devin):
+    client = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path), idle_timeout=0.25)
+    try:
+        client.chat.completions.create(
+            model="swe-2-1-medium",
+            messages=[{"role": "user", "content": "hi"}],
+            timeout=15,
+        )
+        sessions = client.active_sessions()
+        assert len(sessions) == 1
+        pid = sessions[0].pid
+        assert _pid_alive(pid)
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and client.active_sessions():
+            time.sleep(0.05)
+        assert client.active_sessions() == []
+        time.sleep(0.1)
+        assert not _pid_alive(pid)
+    finally:
+        client.close()
+
+
+# --- 4. Concurrent conversations stay isolated --------------------------------------------
+
+
+def test_two_concurrent_conversations_do_not_mix(direct_module, fake_direct_devin):
+    client = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path))
+    try:
+        results: dict[str, tuple[str, str]] = {}
+
+        def _conv(tag: str):
+            sys_m = {"role": "system", "content": f"SYS_{tag}"}
+            u1 = {"role": "user", "content": f"SLEEP:0.15 hello_{tag}_1"}
+            r1 = client.chat.completions.create(model="swe-2-1-medium", messages=[sys_m, u1], timeout=15)
+            a1 = {"role": "assistant", "content": r1.choices[0].message.content}
+            u2 = {"role": "user", "content": f"followup_{tag}_2"}
+            r2 = client.chat.completions.create(model="swe-2-1-medium", messages=[sys_m, u1, a1, u2], timeout=15)
+            results[tag] = (r1.choices[0].message.content, r2.choices[0].message.content)
+
+        t_a = threading.Thread(target=_conv, args=("ALPHA",))
+        t_b = threading.Thread(target=_conv, args=("BETA",))
+        t_a.start()
+        t_b.start()
+        t_a.join(timeout=20)
+        t_b.join(timeout=20)
+        assert not t_a.is_alive() and not t_b.is_alive()
+
+        a1_txt, a2_txt = results["ALPHA"]
+        b1_txt, b2_txt = results["BETA"]
+        pid_a1 = a1_txt.split("pid=", 1)[1].split()[0]
+        pid_a2 = a2_txt.split("pid=", 1)[1].split()[0]
+        pid_b1 = b1_txt.split("pid=", 1)[1].split()[0]
+        pid_b2 = b2_txt.split("pid=", 1)[1].split()[0]
+        assert pid_a1 == pid_a2
+        assert pid_b1 == pid_b2
+        assert pid_a1 != pid_b1
+        assert "turn=2" in a2_txt and "followup_ALPHA_2" in a2_txt
+        assert "turn=2" in b2_txt and "followup_BETA_2" in b2_txt
+    finally:
+        client.close()
+
+
+# --- 5. Devin built-in tools & permissions are disabled / denied --------------------------
+
+
+def test_builtin_tools_disabled_in_config_and_requests_denied(direct_module, fake_direct_devin):
+    client = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path))
+    try:
+        r = client.chat.completions.create(
+            model="swe-2-1-medium",
+            messages=[{"role": "user", "content": "ASK_BUILTIN_EXEC"}],
+            tools=[_sample_tool("terminal")],
+            timeout=15,
+        )
+        assert "reject_once" in r.choices[0].message.content
+        assert "fs_err=True" in r.choices[0].message.content
+
+        ev = _events(fake_direct_devin.log)
+        spawn = next(e for e in ev if e.get("event") == "spawn")
+        cfg = spawn["config"]
+        assert cfg["subagents_enabled"] is False
+        for banned in ("exec", "read", "edit", "write", "grep", "glob", "skill", "webfetch", "web_search"):
+            assert banned in cfg["disabled_tools"]
+        assert "Exec(*)" in cfg["permissions"]["deny"]
+        assert "mcp__hermes__*" in cfg["permissions"]["allow"]
+        # Isolated HOME / XDG_CONFIG_HOME / XDG_DATA_HOME (not pointing at user's real ~/.config/devin)
+        assert "hermes-devin-direct-" in spawn["xdg_config_home"]
+        assert "hermes-devin-direct-" in spawn["xdg_data_home"]
+        assert "hermes-devin-direct-" in spawn["home"]
+
+        init_ev = next(e for e in ev if e.get("event") == "initialize")
+        assert init_ev["clientCapabilities"] == {}
+
+        sess = client.active_sessions()[0]
+        assert len(sess.denied_permissions) == 2  # Both exec permission and fs/read_text_file denied!
+    finally:
+        client.close()
+
+
+# --- 6. Streaming text + reasoning & async interface --------------------------------------
+
+
+def test_streaming_emits_reasoning_and_text_deltas_incrementally(direct_module, fake_direct_devin):
+    client = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path))
+    try:
+        stream = client.chat.completions.create(
+            model="swe-2-1-medium",
+            messages=[{"role": "user", "content": "STREAM_CHUNKS"}],
+            stream=True,
+            timeout=15,
+        )
+        thoughts: list[str] = []
+        texts: list[str] = []
+        final_chunk = None
+        for chunk in stream:
+            delta = chunk.choices[0].delta
+            if getattr(delta, "reasoning_content", None):
+                thoughts.append(delta.reasoning_content)
+            if getattr(delta, "content", None):
+                texts.append(delta.content)
+            if chunk.choices[0].finish_reason is not None:
+                final_chunk = chunk
+        assert thoughts == ["think-1 ", "think-2"]
+        assert texts == ["hello ", "streamed ", "world"]
+        assert final_chunk is not None
+        assert final_chunk.choices[0].finish_reason == "stop"
+        assert final_chunk._response.choices[0].message.content == "hello streamed world"
+        assert final_chunk._response.choices[0].message.reasoning_content == "think-1 think-2"
+    finally:
+        client.close()
+
+
+def test_async_create_and_stream_work_inside_event_loop(direct_module, fake_direct_devin):
+    client = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path))
+
+    async def _run():
+        resp = await client.chat.completions.create(
+            model="swe-2-1-medium",
+            messages=[{"role": "user", "content": "async ping"}],
+            timeout=15,
+        )
+        assert "echo=async ping" in resp.choices[0].message.content
+
+        stream = await client.chat.completions.create(
+            model="swe-2-1-medium",
+            messages=[{"role": "user", "content": "STREAM_CHUNKS"}],
+            stream=True,
+            timeout=15,
+        )
+        chunks = []
+        async for ch in stream:
+            if getattr(ch.choices[0].delta, "content", None):
+                chunks.append(ch.choices[0].delta.content)
+        assert "".join(chunks) == "hello streamed world"
+
+    try:
+        asyncio.run(_run())
+    finally:
+        client.close()
+
+
+# --- 7. Error handling with status_code ---------------------------------------------------
+
+
+def test_errors_carry_clear_messages_and_status_codes(direct_module, fake_direct_devin, monkeypatch, tmp_path):
+    # Missing CLI -> 503
+    missing = tmp_path / "no-such-devin"
+    c_missing = direct_module.devin_direct.create_client(command=str(missing))
+    with pytest.raises(direct_module.DevinCLIMissingError) as exc_missing:
+        c_missing.chat.completions.create(model="swe-2-1-medium", messages=[{"role": "user", "content": "hi"}], timeout=5)
+    assert exc_missing.value.status_code == 503
+    assert "cli.devin.ai" in str(exc_missing.value)
+    c_missing.close()
+
+    # Logged out -> 401
+    monkeypatch.setenv("FAKE_DEVIN_LOGGED_IN", "0")
+    c_auth = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path))
+    with pytest.raises(direct_module.DevinAuthError) as exc_auth:
+        c_auth.chat.completions.create(model="swe-2-1-medium", messages=[{"role": "user", "content": "hi"}], timeout=10)
+    assert exc_auth.value.status_code == 401
+    assert "auth login" in str(exc_auth.value)
+    c_auth.close()
+    monkeypatch.setenv("FAKE_DEVIN_LOGGED_IN", "1")
+
+    # Refusal -> 400
+    c_ref = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path))
+    with pytest.raises(direct_module.DevinRefusalError) as exc_ref:
+        c_ref.chat.completions.create(model="swe-2-1-medium", messages=[{"role": "user", "content": "TRIGGER_REFUSAL"}], timeout=10)
+    assert exc_ref.value.status_code == 400
+    assert "Cannot comply" in str(exc_ref.value)
+    c_ref.close()
+
+    # Rate limit -> 429
+    c_rl = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path))
+    with pytest.raises(direct_module.DevinRateLimitError) as exc_rl:
+        c_rl.chat.completions.create(model="swe-2-1-medium", messages=[{"role": "user", "content": "TRIGGER_RATE_LIMIT"}], timeout=10)
+    assert exc_rl.value.status_code == 429
+    c_rl.close()
+
+    # Timeout -> 504 (and isinstance TimeoutError)
+    c_to = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path))
+    with pytest.raises(direct_module.DevinTimeoutError) as exc_to:
+        c_to.chat.completions.create(model="swe-2-1-medium", messages=[{"role": "user", "content": "SLEEP:3"}], timeout=0.4)
+    assert exc_to.value.status_code == 504
+    assert isinstance(exc_to.value, TimeoutError)
+    c_to.close()
+
+
+# --- 8. Hermes core integration & side-by-side coexistence with devin-acp -----------------
+
+
+def test_hermes_loads_devin_direct_alongside_devin_acp(hermes_root, fake_direct_devin, tmp_path, monkeypatch):
+    home = tmp_path / "hermes-home"
+    shutil.copytree(ACP_PLUGIN_DIR, home / "plugins" / "model-providers" / "devin-acp")
+    shutil.copytree(DIRECT_PLUGIN_DIR, home / "plugins" / "model-providers" / "devin-direct")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.delenv("HERMES_PROFILE", raising=False)
+    monkeypatch.setenv("GH_TOKEN", "ghp_must_not_leak")
+    for name in [m for m in list(sys.modules) if m == "providers" or m.startswith("providers.")]:
+        monkeypatch.delitem(sys.modules, name)
+
+    providers = importlib.import_module("providers")
+    acp_profile = providers.get_provider_profile("devin-acp")
+    direct_profile = providers.get_provider_profile("devin-direct")
+    assert acp_profile.name == "devin-acp"
+    assert direct_profile.name == "devin-direct"
+    assert direct_profile.display_name == "Devin Subscription (Direct)"
+    assert direct_profile.base_url == "process://devin-direct"
+    assert direct_profile.supports_streaming is True
+    assert direct_profile.setup_status()["logged_in"] is True
+    assert "swe-2.1" in (direct_profile.fetch_models() or [])
+
+    from agent.transports.chat_completions import ChatCompletionsTransport
+    from hermes_constants import parse_reasoning_effort
+
+    kwargs = ChatCompletionsTransport().build_kwargs(
+        "swe-2.1",
+        [{"role": "user", "content": "ping"}],
+        provider_profile=direct_profile,
+        reasoning_config=parse_reasoning_effort("high"),
+        session_id="hermes-sess-1",
+        timeout=15,
+    )
+    assert kwargs["model"] == "swe-2-1-high"
+    assert kwargs["hermes_session_id"] == "hermes-sess-1"
+
+    client = direct_profile.create_client(command=str(fake_direct_devin.path))
+    try:
+        resp = client.chat.completions.create(**kwargs)
+        assert "model=swe-2-1-high" in resp.choices[0].message.content
+        ev = _events(fake_direct_devin.log)
+        assert not any(e.get("has_gh_token") for e in ev)
+    finally:
+        client.close()
+
+
+def test_install_script_direct_installs_into_temp_hermes_home(fake_direct_devin, tmp_path):
+    hermes_home = tmp_path / "hermes-install-home"
+    env = dict(os.environ, HERMES_HOME=str(hermes_home), HERMES_AGENT_ROOT="/nonexistent")
+    proc = subprocess.run(
+        ["bash", str(REPO_ROOT / "install.sh"), "--direct"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    target = hermes_home / "plugins" / "model-providers" / "devin-direct"
+    assert (target / "__init__.py").is_file()
+    assert (target / "client.py").is_file()
+    assert (target / "session.py").is_file()
+    assert (target / "mcp_server.py").is_file()
+    assert (target / "plugin.yaml").is_file()
+    assert "Devin Subscription (Direct)" in proc.stdout
+
+
+def test_crashed_session_rebuilds_cleanly_on_next_turn(direct_module, fake_direct_devin):
+    client = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path))
+    try:
+        u1 = {"role": "user", "content": "turn one"}
+        r1 = client.chat.completions.create(model="swe-2-1-medium", messages=[u1], timeout=15)
+        a1 = {"role": "assistant", "content": r1.choices[0].message.content}
+        old_session = client.active_sessions()[0]
+        old_pid = old_session.pid
+        # Simulate external process crash.
+        os.kill(old_pid, 9)
+        old_session.process.wait(timeout=3)
+
+        u2 = {"role": "user", "content": "turn two after crash"}
+        r2 = client.chat.completions.create(model="swe-2-1-medium", messages=[u1, a1, u2], timeout=15)
+        assert "turn=1" in r2.choices[0].message.content
+        new_pid = client.active_sessions()[0].pid
+        assert new_pid != old_pid
+    finally:
+        client.close()
+
+
+def test_early_stream_close_kills_process_tree_and_auxiliary_does_not_linger(direct_module, fake_direct_devin, tmp_path):
+    pidfile = tmp_path / "stream_pids.txt"
+    client = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path))
+    try:
+        stream = client.chat.completions.create(
+            model="swe-2-1-medium",
+            messages=[{"role": "user", "content": f"SPAWN_CHILD_AND_HANG:{pidfile}"}],
+            stream=True,
+            timeout=30,
+        )
+        first = next(stream)
+        assert first.choices[0].delta.reasoning_content == "hanging..."
+        parent_pid, child_pid = (int(x) for x in pidfile.read_text().strip().split(","))
+        stream.close()
+        time.sleep(0.15)
+        assert not _pid_alive(parent_pid)
+        assert not _pid_alive(child_pid)
+
+        # Auxiliary one-shot call closes its session immediately after completion.
+        resp = client.chat.completions.create(
+            model="swe-2-1-medium",
+            messages=[{"role": "user", "content": "make a title"}],
+            hermes_auxiliary=True,
+            timeout=15,
+        )
+        assert "echo=make a title" in resp.choices[0].message.content
+        assert client.active_sessions() == []
+    finally:
+        client.close()
+
+
+def test_base64_image_is_forwarded_as_acp_image_block(direct_module, fake_direct_devin):
+    client = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path))
+    try:
+        r = client.chat.completions.create(
+            model="swe-2-1-medium",
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "describe image"},
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+                    ],
+                }
+            ],
+            timeout=15,
+        )
+        assert "imgs=1" in r.choices[0].message.content
+    finally:
+        client.close()
+
+
+def test_classify_api_error_maps_all_devin_direct_errors(direct_module):
+    fn = direct_module.classify_api_error
+    assert fn(direct_module.DevinCancelledError("cancelled"))["reason"] == "timeout"
+    assert fn(direct_module.DevinTimeoutError("timed out"))["reason"] == "timeout"
+    assert fn(direct_module.DevinAuthError("logged out"))["reason"] == "auth"
+    assert fn(direct_module.DevinCLIMissingError("missing"))["should_fallback"] is True
+    assert fn(direct_module.DevinRefusalError("refused"))["reason"] == "content_policy_blocked"
+    assert fn(direct_module.DevinRateLimitError("429"))["reason"] == "rate_limit"
+    assert fn(direct_module.DevinProcessError("crash"))["reason"] == "server_error"
+    assert fn(ValueError("unrelated")) is None
+
