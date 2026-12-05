@@ -77,9 +77,10 @@ def _mcp_post(url: str, payload: dict) -> dict:
         return json.loads(raw) if raw.strip() else {"http_status": resp.status}
 
 
-def _mcp_handshake(url: str) -> list[dict]:
+def _mcp_initialize(url: str) -> dict:
+    """Perform MCP startup handshake (``server/discover`` -> ``initialize`` -> ``notifications/initialized``) without ``tools/list``."""
     _mcp_post(url, {"jsonrpc": "2.0", "id": 0, "method": "server/discover", "params": {}})
-    _mcp_post(
+    init_resp = _mcp_post(
         url,
         {
             "jsonrpc": "2.0",
@@ -89,8 +90,29 @@ def _mcp_handshake(url: str) -> list[dict]:
         },
     )
     _mcp_post(url, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+    return init_resp.get("result") or {}
+
+
+def _mcp_list_tools(url: str) -> list[dict]:
     listed = _mcp_post(url, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
     return (listed.get("result") or {}).get("tools") or []
+
+
+def _parse_tools_from_instructions(instructions: str) -> dict[str, str]:
+    """Extract ``hermes_name -> mcp_name`` map from ``### <mcp_name> [(Hermes tool: <orig>)]`` headings."""
+    mapping: dict[str, str] = {}
+    for line in (instructions or "").splitlines():
+        if not line.startswith("### "):
+            continue
+        heading = line[4:].strip()
+        if " (Hermes tool: " in heading and heading.endswith(")"):
+            mcp_name, rest = heading.split(" (Hermes tool: ", 1)
+            hermes_name = rest[:-1].strip()
+            mapping[mcp_name.strip()] = mcp_name.strip()
+            mapping[hermes_name] = mcp_name.strip()
+        elif heading:
+            mapping[heading] = heading
+    return mapping
 
 
 def _parse_flag(argv: list[str], flag: str) -> str:
@@ -108,23 +130,50 @@ def _acp(argv: list[str]) -> int:
     if cfg_path and os.path.isfile(cfg_path):
         with open(cfg_path, encoding="utf-8") as fh:
             cfg_data = json.load(fh)
+    mcp_cfg_data = None
+    mcp_url = ""
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg_cfg:
+        mcp_cfg_path = os.path.join(xdg_cfg, "devin", "mcp_config.json")
+        if os.path.isfile(mcp_cfg_path):
+            with open(mcp_cfg_path, encoding="utf-8") as fh:
+                mcp_cfg_data = json.load(fh)
+            hermes_entry = ((mcp_cfg_data or {}).get("mcpServers") or {}).get("hermes")
+            if isinstance(hermes_entry, dict) and hermes_entry.get("url"):
+                mcp_url = str(hermes_entry["url"])
     _log(
         {
             "event": "spawn",
             "argv": argv,
             "model": model,
             "config": cfg_data,
+            "mcp_config": mcp_cfg_data,
             "has_gh_token": "GH_TOKEN" in os.environ,
             "cwd": os.getcwd(),
             "home": os.environ.get("HOME"),
-            "xdg_config_home": os.environ.get("XDG_CONFIG_HOME"),
+            "xdg_config_home": xdg_cfg,
             "xdg_data_home": os.environ.get("XDG_DATA_HOME"),
         }
     )
 
     session_id = f"fake-sess-{os.getpid()}"
-    mcp_url = ""
+    mcp_initialized = False
+    mcp_instructions = ""
+    mcp_instruction_tools: dict[str, str] = {}
     mcp_tools: list[dict] = []
+    if mcp_url:
+        init_res = _mcp_initialize(mcp_url)
+        mcp_initialized = True
+        mcp_instructions = str(init_res.get("instructions") or "")
+        mcp_instruction_tools = _parse_tools_from_instructions(mcp_instructions)
+        _log(
+            {
+                "event": "mcp_initialize",
+                "serverInfo": init_res.get("serverInfo"),
+                "instructions": mcp_instructions,
+                "parsed_tools": mcp_instruction_tools,
+            }
+        )
     prompt_idx = 0
     server_req_id = 1000
 
@@ -154,6 +203,19 @@ def _acp(argv: list[str]) -> int:
             for srv in servers:
                 if isinstance(srv, dict) and srv.get("name") == "hermes" and srv.get("url"):
                     mcp_url = str(srv["url"])
+            if mcp_url and not mcp_initialized:
+                init_res = _mcp_initialize(mcp_url)
+                mcp_initialized = True
+                mcp_instructions = str(init_res.get("instructions") or "")
+                mcp_instruction_tools = _parse_tools_from_instructions(mcp_instructions)
+                _log(
+                    {
+                        "event": "mcp_initialize",
+                        "serverInfo": init_res.get("serverInfo"),
+                        "instructions": mcp_instructions,
+                        "parsed_tools": mcp_instruction_tools,
+                    }
+                )
             _log({"event": "session_new", "mcp_servers": servers})
             _send(
                 {
@@ -383,8 +445,11 @@ def _acp(argv: list[str]) -> int:
 
             if "CALL_RAW_MCP_TOOL:" in prompt_text and mcp_url:
                 raw_name = prompt_text.split("CALL_RAW_MCP_TOOL:", 1)[1].splitlines()[0].strip()
-                if not mcp_tools:
-                    mcp_tools = _mcp_handshake(mcp_url)
+                if not mcp_initialized:
+                    init_res = _mcp_initialize(mcp_url)
+                    mcp_initialized = True
+                    mcp_instructions = str(init_res.get("instructions") or "")
+                    mcp_instruction_tools = _parse_tools_from_instructions(mcp_instructions)
                 tool_resp = _mcp_post(
                     mcp_url,
                     {"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": raw_name, "arguments": {}}},
@@ -408,8 +473,11 @@ def _acp(argv: list[str]) -> int:
             if "CALL_TWO_TOOLS:" in prompt_text and mcp_url:
                 spec = prompt_text.split("CALL_TWO_TOOLS:", 1)[1].split()[0]
                 t1, t2 = spec.split(":", 1)
-                if not mcp_tools:
-                    mcp_tools = _mcp_handshake(mcp_url)
+                if not mcp_initialized:
+                    init_res = _mcp_initialize(mcp_url)
+                    mcp_initialized = True
+                    mcp_instructions = str(init_res.get("instructions") or "")
+                    mcp_instruction_tools = _parse_tools_from_instructions(mcp_instructions)
                 r1 = _mcp_post(mcp_url, {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": t1, "arguments": {"step": 1}}})
                 r2 = _mcp_post(mcp_url, {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": t2, "arguments": {"step": 2}}})
                 txt1 = ((r1.get("result") or {}).get("content") or [{}])[0].get("text", "")
@@ -431,12 +499,19 @@ def _acp(argv: list[str]) -> int:
                 tail = prompt_text.split("CALL_TOOL:", 1)[1].splitlines()[0].strip()
                 tool_name, _, args_raw = tail.partition(":")
                 args = json.loads(args_raw) if args_raw else {}
-                if not mcp_tools:
-                    mcp_tools = _mcp_handshake(mcp_url)
-                # Pick matching MCP name (including hashed aliases)
-                chosen = tool_name
-                if not any(t["name"] == tool_name for t in mcp_tools) and mcp_tools:
-                    chosen = mcp_tools[0]["name"]
+                if not mcp_initialized:
+                    init_res = _mcp_initialize(mcp_url)
+                    mcp_initialized = True
+                    mcp_instructions = str(init_res.get("instructions") or "")
+                    mcp_instruction_tools = _parse_tools_from_instructions(mcp_instructions)
+                # Resolve MCP name directly from initialize.instructions (including hashed aliases), without tools/list.
+                chosen = mcp_instruction_tools.get(tool_name)
+                if not chosen:
+                    if not mcp_tools:
+                        mcp_tools = _mcp_list_tools(mcp_url)
+                    chosen = tool_name
+                    if not any(t["name"] == tool_name for t in mcp_tools) and mcp_tools:
+                        chosen = mcp_tools[0]["name"]
                 _send(
                     {
                         "jsonrpc": "2.0",

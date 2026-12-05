@@ -1006,3 +1006,181 @@ def test_uninstall_script_rejects_unknown_provider(tmp_path):
     assert not direct_dir.exists()
 
 
+# --- 10. FIX-2 regression tests (upfront MCP tool schemas & deferred-tool guidance) -------
+
+
+def test_mcp_initialize_delivers_all_tool_schemas_upfront_without_tools_list(direct_module, fake_direct_devin):
+    long_name = "very_long_hermes_custom_tool_name_exceeding_fifty_characters_for_alias"
+    tools = [
+        _sample_tool("terminal"),
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a text file with line numbers.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "File path to read"},
+                        "offset": {"type": "integer", "default": 1},
+                    },
+                    "required": ["path"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "tool_search",
+                "description": "Search deferred tools on demand.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                    "required": ["query"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "tool_describe",
+                "description": "Load JSON schemas for deferred tools returned by tool_search.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"names": {"type": "array", "items": {"type": "string"}}},
+                    "required": ["names"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "tool_call",
+                "description": "Invoke deferred tools.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "calls": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {"name": {"type": "string"}, "arguments": {"type": "object"}},
+                                "required": ["name", "arguments"],
+                            },
+                        }
+                    },
+                    "required": ["calls"],
+                },
+            },
+        },
+        _sample_tool(long_name),
+    ]
+
+    client = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path))
+    try:
+        r1 = client.chat.completions.create(
+            model="swe-2-1-medium",
+            messages=[
+                {"role": "system", "content": "HERMES_SYSTEM_PROMPT_UNMODIFIED"},
+                {"role": "user", "content": 'CALL_TOOL:terminal:{"command":"date"}'},
+            ],
+            tools=tools,
+            hermes_session_id="sess-fix2-schemas",
+            timeout=15,
+        )
+        assert r1.choices[0].finish_reason == "tool_calls"
+        tc = r1.choices[0].message.tool_calls[0]
+        assert tc.function.name == "terminal"
+        assert json.loads(tc.function.arguments) == {"command": "date"}
+
+        sess = next(s for s in client.active_sessions() if s.hermes_session_id == "sess-fix2-schemas")
+        assert sess.mcp_server is not None
+        assert sess.mcp_server.request_counts.get("initialize", 0) == 1
+        assert sess.mcp_server.request_counts.get("tools/list", 0) == 0
+        assert sess.mcp_server.request_counts.get("tools/call", 0) == 1
+
+        ev = _events(fake_direct_devin.log)
+        spawn = next(e for e in ev if e.get("event") == "spawn")
+        session_new = next(e for e in ev if e.get("event") == "session_new")
+        mcp_init = next(e for e in ev if e.get("event") == "mcp_initialize")
+        prompt_ev = next(e for e in ev if e.get("event") == "prompt")
+
+        # Loopback MCP registered via mcp_config.json only (no duplicate in session/new).
+        assert "hermes" in (spawn["mcp_config"] or {}).get("mcpServers", {})
+        assert session_new["mcp_servers"] == []
+
+        # mcp_list_tools disabled in config; mcp_call_tool remains enabled when tools exist.
+        assert "mcp_list_tools" in spawn["config"]["disabled_tools"]
+        assert "mcp_call_tool" not in spawn["config"]["disabled_tools"]
+
+        # MCP initialize happened BEFORE session/prompt and delivered every tool's schema upfront.
+        assert ev.index(mcp_init) < ev.index(prompt_ev)
+        instructions = mcp_init["instructions"]
+        for expected in (
+            "### terminal",
+            '"required":["command"]',
+            "### read_file",
+            '"required":["path"]',
+            "### tool_search",
+            "### tool_describe",
+            '"required":["names"]',
+            "### tool_call",
+            '"required":["calls"]',
+            f"(Hermes tool: {long_name})",
+            "Do NOT call `mcp_list_tools`",
+            "NEVER call `tool_describe`, `tool_search`, or `tool_call` for any directly-listed tool",
+        ):
+            assert expected in instructions
+
+        # Prompt preserves Hermes system prompt verbatim, guides direct mcp_call_tool without mcp_list_tools,
+        # and separates direct tools from Hermes' deferred bridge.
+        prompt_text = prompt_ev["text"]
+        assert "HERMES_SYSTEM_PROMPT_UNMODIFIED" in prompt_text
+        assert "Skip `mcp_list_tools` completely" in prompt_text
+        assert "Before calling a Hermes tool for the first time" not in prompt_text
+        assert "Never call `tool_describe`, `tool_search`, or `tool_call` for directly-listed tools" in prompt_text
+
+        # Tool-less config disables both mcp_list_tools and mcp_call_tool.
+        no_tool_cfg = direct_module.build_devin_config(has_tools=False)
+        assert "mcp_list_tools" in no_tool_cfg["disabled_tools"]
+        assert "mcp_call_tool" in no_tool_cfg["disabled_tools"]
+    finally:
+        client.close()
+
+
+def test_live_smoke_hermes_helpers_enforce_nonempty_date_and_confined_read_file(tmp_path):
+    smoke_path = REPO_ROOT / "scripts" / "live_smoke.py"
+    spec = importlib.util.spec_from_file_location("live_smoke_fix2_test", smoke_path)
+    smoke = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(smoke)
+
+    # Date reply checks (Japanese and English date formats; empty/unrelated replies fail).
+    jp_date = "2026年 12月  6日 日曜日 00:05:59 JST"
+    assert smoke._reply_contains_date("2026年 12月 6日 日曜日 00:05:59 JST", jp_date) is True
+    assert smoke._reply_contains_date("2026-12-06 00:05 JST", jp_date) is True
+    assert smoke._reply_contains_date("", jp_date) is False
+    assert smoke._reply_contains_date("   ", jp_date) is False
+    assert smoke._reply_contains_date("Done!", jp_date) is False
+
+    en_date = "Sat Dec  5 23:43:23 JST 2026"
+    assert smoke._reply_contains_date("Sat Dec 5 23:43:23 JST 2026", en_date) is True
+
+    # Confined read_file helper only reads inside allowed_root.
+    work = tmp_path / "work"
+    work.mkdir()
+    note = work / "note.txt"
+    note.write_text("合言葉: HERMES-SAKURA-7391\n", encoding="utf-8")
+    outside = tmp_path / "secret.txt"
+    outside.write_text("TOP_SECRET\n", encoding="utf-8")
+
+    ok_text, is_err, allowed = smoke._run_allowed_read_file({"path": str(note)}, work)
+    assert allowed is True and is_err is False
+    assert "HERMES-SAKURA-7391" in ok_text
+
+    for bad_args in ({"path": str(outside)}, {"path": "../secret.txt"}, {"path": "/etc/passwd"}, {}):
+        err_text, is_err, allowed = smoke._run_allowed_read_file(bad_args, work)
+        assert allowed is False and is_err is True
+        assert "TOP_SECRET" not in err_text
+
+
+

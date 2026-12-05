@@ -1,0 +1,210 @@
+{
+  "timestamp_utc": "2026-12-05T15:07:16.471826+00:00",
+  "mode": "hermes",
+  "model": "swe-2-1-medium",
+  "provider": "devin-direct",
+  "hermes_context": {
+    "tool_count": 20,
+    "tool_names": [
+      "browser_exec",
+      "clarify",
+      "delegate_task",
+      "execute_code",
+      "manage_connections",
+      "memory",
+      "patch",
+      "read_file",
+      "search_files",
+      "skill_manage",
+      "skill_view",
+      "skills_list",
+      "terminal",
+      "text_to_speech",
+      "web_extract",
+      "web_search",
+      "write_file",
+      "tool_search",
+      "tool_describe",
+      "tool_call"
+    ],
+    "has_deferred_bridge": true,
+    "system_prompt_chars": 8095
+  },
+  "setup_status": {
+    "available": true,
+    "logged_in": true,
+    "plan": "Devin subscription",
+    "detail": "Devin CLI is authenticated.",
+    "login_command": [
+      "/home/tr4ube/.local/bin/devin",
+      "auth",
+      "login"
+    ]
+  },
+  "chat_turns": {
+    "turn1_seconds": 6.221,
+    "turn1_inference_seconds": 4.178,
+    "turn2_seconds": 2.589,
+    "same_process": true,
+    "pid_turn1": 1362376,
+    "pid_turn2": 1362376,
+    "turn1_reply": "にゃほ〜♡",
+    "turn2_reply": "秋",
+    "turn1_non_empty": true,
+    "turn2_non_empty": true,
+    "turn1_stream_chunks": {
+      "text_chunks": 2,
+      "reasoning_chunks": 1
+    },
+    "turn2_stream_chunks": {
+      "text_chunks": 1,
+      "reasoning_chunks": 1
+    },
+    "turn1_usage": {
+      "prompt_tokens": 17119,
+      "completion_tokens": 117,
+      "total_tokens": 17236,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "turn2_usage": {
+      "prompt_tokens": 17275,
+      "completion_tokens": 50,
+      "total_tokens": 17325,
+      "prompt_tokens_details": {
+        "cached_tokens": 17056
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "turn2_cached_tokens": 17056,
+    "native_tool_calls": [],
+    "denied_permissions": 0,
+    "startup_timings": {
+      "popen_seconds": 0.0016,
+      "acp_initialize_seconds": 0.6945,
+      "acp_session_new_seconds": 1.347,
+      "mcp_wait_seconds": 0.0,
+      "total_startup_seconds": 2.0433
+    },
+    "mcp_handshake_seconds": 0.0016,
+    "mcp_request_counts": {
+      "server/discover": 1,
+      "initialize": 1,
+      "notifications/initialized": 1
+    },
+    "mcp_tools_list_calls": 0,
+    "mcp_instructions_chars": 39103
+  },
+  "date_tool_run": {
+    "total_seconds": 9.432,
+    "round_trips": 2,
+    "total_hermes_tool_calls": 1,
+    "tool_call_counts": {
+      "terminal": 1
+    },
+    "bridge_tool_calls": 0,
+    "does_not_exist_errors": 0,
+    "disallowed_command_errors": 0,
+    "tool_error_results": 0,
+    "tool_invocations": [
+      {
+        "id": "call_devin_082a40f8c3a04342",
+        "name": "terminal",
+        "arguments": {
+          "command": "date"
+        },
+        "is_error": false
+      }
+    ],
+    "final_reply": "2026年 12月  6日 日曜日 00:07:35 JST",
+    "reply_non_empty": true,
+    "actual_date_output": "2026年 12月  6日 日曜日 00:07:35 JST",
+    "devin_native_tool_calls": [],
+    "devin_denied_permissions": 0,
+    "devin_session_prompt_count": 1,
+    "startup_timings": {
+      "popen_seconds": 0.0011,
+      "acp_initialize_seconds": 0.7216,
+      "acp_session_new_seconds": 1.7658,
+      "mcp_wait_seconds": 0.0,
+      "total_startup_seconds": 2.4887
+    },
+    "mcp_handshake_seconds": 0.002,
+    "mcp_request_counts": {
+      "server/discover": 1,
+      "initialize": 1,
+      "notifications/initialized": 1,
+      "tools/call": 1
+    },
+    "mcp_tools_list_calls": 0,
+    "mcp_instructions_chars": 39103,
+    "hermes_terminal_calls": 1,
+    "reply_contains_date": true
+  },
+  "note_read_run": {
+    "total_seconds": 9.183,
+    "round_trips": 2,
+    "total_hermes_tool_calls": 1,
+    "tool_call_counts": {
+      "read_file": 1
+    },
+    "bridge_tool_calls": 0,
+    "does_not_exist_errors": 0,
+    "disallowed_command_errors": 0,
+    "tool_error_results": 0,
+    "tool_invocations": [
+      {
+        "id": "call_devin_621cca9920464473",
+        "name": "read_file",
+        "arguments": {
+          "limit": 2000,
+          "offset": 1,
+          "path": "/home/tr4ube/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-VeWIK2/hermes-devin-direct-real-smoke-v7_hf57j/smoke_work/note.txt"
+        },
+        "is_error": false
+      }
+    ],
+    "final_reply": "HERMES-SAKURA-7391",
+    "reply_non_empty": true,
+    "actual_date_output": null,
+    "devin_native_tool_calls": [],
+    "devin_denied_permissions": 0,
+    "devin_session_prompt_count": 1,
+    "startup_timings": {
+      "popen_seconds": 0.001,
+      "acp_initialize_seconds": 0.9394,
+      "acp_session_new_seconds": 1.2033,
+      "mcp_wait_seconds": 0.0,
+      "total_startup_seconds": 2.1439
+    },
+    "mcp_handshake_seconds": 0.0016,
+    "mcp_request_counts": {
+      "server/discover": 1,
+      "initialize": 1,
+      "notifications/initialized": 1,
+      "tools/call": 1
+    },
+    "mcp_tools_list_calls": 0,
+    "mcp_instructions_chars": 39103,
+    "hermes_read_file_calls": 1,
+    "expected_passphrase": "HERMES-SAKURA-7391",
+    "passphrase_matched": true
+  },
+  "cleanup": {
+    "spawned_pids": [
+      1362376,
+      1365637,
+      1369379
+    ],
+    "leftover_pids": [],
+    "leftover_count": 0,
+    "user_devin_dirs_untouched": false,
+    "user_devin_dirs_untouched_during_acp": true
+  }
+}
