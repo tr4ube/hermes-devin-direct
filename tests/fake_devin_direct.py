@@ -26,8 +26,11 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
+
+_LOG_LOCK = threading.Lock()
 
 MODELS = {
     "families": [
@@ -54,9 +57,10 @@ def _logged_in() -> bool:
 def _log(entry: dict) -> None:
     path = os.environ.get("FAKE_DEVIN_LOG")
     if path:
-        entry = {"pid": os.getpid(), **entry}
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry) + "\n")
+        entry = {"pid": os.getpid(), "ts": time.monotonic(), **entry}
+        with _LOG_LOCK:
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry) + "\n")
 
 
 def _send(msg: dict) -> None:
@@ -91,6 +95,41 @@ def _mcp_initialize(url: str) -> dict:
     )
     _mcp_post(url, {"jsonrpc": "2.0", "method": "notifications/initialized"})
     return init_resp.get("result") or {}
+
+
+def _mcp_initialize_and_log(url: str, *, state: dict, lock: threading.Lock) -> None:
+    """Run MCP handshake and log ``mcp_initialize`` before sending ``notifications/initialized``.
+
+    Logging after ``initialize`` completes and before ``notifications/initialized`` releases the
+    host's handshake barrier guarantees deterministic event ordering in ``FAKE_DEVIN_LOG`` while
+    still failing immediately if the host sends ``session/prompt`` before handshake completes.
+    """
+    _mcp_post(url, {"jsonrpc": "2.0", "id": 0, "method": "server/discover", "params": {}})
+    init_resp = _mcp_post(
+        url,
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "fake-rmcp", "version": "1"}},
+        },
+    )
+    init_res = init_resp.get("result") or {}
+    instructions = str(init_res.get("instructions") or "")
+    parsed_tools = _parse_tools_from_instructions(instructions)
+    with lock:
+        state["initialized"] = True
+        state["instructions"] = instructions
+        state["instruction_tools"] = parsed_tools
+    _log(
+        {
+            "event": "mcp_initialize",
+            "serverInfo": init_res.get("serverInfo"),
+            "instructions": instructions,
+            "parsed_tools": parsed_tools,
+        }
+    )
+    _mcp_post(url, {"jsonrpc": "2.0", "method": "notifications/initialized"})
 
 
 def _mcp_list_tools(url: str) -> list[dict]:
@@ -157,23 +196,26 @@ def _acp(argv: list[str]) -> int:
     )
 
     session_id = f"fake-sess-{os.getpid()}"
-    mcp_initialized = False
-    mcp_instructions = ""
-    mcp_instruction_tools: dict[str, str] = {}
+    skip_mcp_handshake = os.environ.get("FAKE_DEVIN_SKIP_MCP_HANDSHAKE", "").strip().lower() in ("1", "true", "yes")
+    exit_after_session_new = os.environ.get("FAKE_DEVIN_EXIT_AFTER_SESSION_NEW", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    try:
+        mcp_handshake_delay = float(os.environ.get("FAKE_DEVIN_MCP_HANDSHAKE_DELAY", "0") or "0")
+    except ValueError:
+        mcp_handshake_delay = 0.0
+
+    mcp_lock = threading.Lock()
+    mcp_state: dict[str, object] = {
+        "initialized": False,
+        "instructions": "",
+        "instruction_tools": {},
+    }
     mcp_tools: list[dict] = []
-    if mcp_url:
-        init_res = _mcp_initialize(mcp_url)
-        mcp_initialized = True
-        mcp_instructions = str(init_res.get("instructions") or "")
-        mcp_instruction_tools = _parse_tools_from_instructions(mcp_instructions)
-        _log(
-            {
-                "event": "mcp_initialize",
-                "serverInfo": init_res.get("serverInfo"),
-                "instructions": mcp_instructions,
-                "parsed_tools": mcp_instruction_tools,
-            }
-        )
+    if mcp_url and not skip_mcp_handshake and mcp_handshake_delay <= 0:
+        _mcp_initialize_and_log(mcp_url, state=mcp_state, lock=mcp_lock)
     prompt_idx = 0
     server_req_id = 1000
 
@@ -203,19 +245,10 @@ def _acp(argv: list[str]) -> int:
             for srv in servers:
                 if isinstance(srv, dict) and srv.get("name") == "hermes" and srv.get("url"):
                     mcp_url = str(srv["url"])
-            if mcp_url and not mcp_initialized:
-                init_res = _mcp_initialize(mcp_url)
-                mcp_initialized = True
-                mcp_instructions = str(init_res.get("instructions") or "")
-                mcp_instruction_tools = _parse_tools_from_instructions(mcp_instructions)
-                _log(
-                    {
-                        "event": "mcp_initialize",
-                        "serverInfo": init_res.get("serverInfo"),
-                        "instructions": mcp_instructions,
-                        "parsed_tools": mcp_instruction_tools,
-                    }
-                )
+            with mcp_lock:
+                already_init = bool(mcp_state["initialized"])
+            if mcp_url and not already_init and not skip_mcp_handshake and mcp_handshake_delay <= 0:
+                _mcp_initialize_and_log(mcp_url, state=mcp_state, lock=mcp_lock)
             _log({"event": "session_new", "mcp_servers": servers})
             _send(
                 {
@@ -234,6 +267,22 @@ def _acp(argv: list[str]) -> int:
                     },
                 }
             )
+            if exit_after_session_new:
+                sys.stderr.write("fake_devin_direct: simulated early exit before MCP handshake\n")
+                sys.stderr.flush()
+                return 1
+            if mcp_url and not skip_mcp_handshake and mcp_handshake_delay > 0:
+                target_url = mcp_url
+                delay_s = mcp_handshake_delay
+
+                def _delayed_mcp_handshake() -> None:
+                    try:
+                        time.sleep(delay_s)
+                        _mcp_initialize_and_log(target_url, state=mcp_state, lock=mcp_lock)
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_delayed_mcp_handshake, daemon=True, name="fake-devin-delayed-mcp").start()
         elif method == "session/set_config_option":
             model = str(params.get("value") or model)
             _send({"jsonrpc": "2.0", "id": req_id, "result": {}})
@@ -443,13 +492,45 @@ def _acp(argv: list[str]) -> int:
                 _send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
                 continue
 
+            if "EMIT_PRIVATE_TITLE_TOOL_CALL" in prompt_text:
+                _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": "tc:private-title",
+                                "title": "Read private customer memo",
+                                "rawInput": {},
+                                "_meta": {},
+                            },
+                        },
+                    }
+                )
+                _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": "emitted private title update"},
+                            },
+                        },
+                    }
+                )
+                _send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+                continue
+
             if "CALL_RAW_MCP_TOOL:" in prompt_text and mcp_url:
                 raw_name = prompt_text.split("CALL_RAW_MCP_TOOL:", 1)[1].splitlines()[0].strip()
-                if not mcp_initialized:
-                    init_res = _mcp_initialize(mcp_url)
-                    mcp_initialized = True
-                    mcp_instructions = str(init_res.get("instructions") or "")
-                    mcp_instruction_tools = _parse_tools_from_instructions(mcp_instructions)
+                with mcp_lock:
+                    already_init = bool(mcp_state["initialized"])
+                if not already_init and not skip_mcp_handshake:
+                    _mcp_initialize_and_log(mcp_url, state=mcp_state, lock=mcp_lock)
                 tool_resp = _mcp_post(
                     mcp_url,
                     {"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": raw_name, "arguments": {}}},
@@ -473,11 +554,10 @@ def _acp(argv: list[str]) -> int:
             if "CALL_TWO_TOOLS:" in prompt_text and mcp_url:
                 spec = prompt_text.split("CALL_TWO_TOOLS:", 1)[1].split()[0]
                 t1, t2 = spec.split(":", 1)
-                if not mcp_initialized:
-                    init_res = _mcp_initialize(mcp_url)
-                    mcp_initialized = True
-                    mcp_instructions = str(init_res.get("instructions") or "")
-                    mcp_instruction_tools = _parse_tools_from_instructions(mcp_instructions)
+                with mcp_lock:
+                    already_init = bool(mcp_state["initialized"])
+                if not already_init and not skip_mcp_handshake:
+                    _mcp_initialize_and_log(mcp_url, state=mcp_state, lock=mcp_lock)
                 r1 = _mcp_post(mcp_url, {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": t1, "arguments": {"step": 1}}})
                 r2 = _mcp_post(mcp_url, {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": t2, "arguments": {"step": 2}}})
                 txt1 = ((r1.get("result") or {}).get("content") or [{}])[0].get("text", "")
@@ -499,13 +579,14 @@ def _acp(argv: list[str]) -> int:
                 tail = prompt_text.split("CALL_TOOL:", 1)[1].splitlines()[0].strip()
                 tool_name, _, args_raw = tail.partition(":")
                 args = json.loads(args_raw) if args_raw else {}
-                if not mcp_initialized:
-                    init_res = _mcp_initialize(mcp_url)
-                    mcp_initialized = True
-                    mcp_instructions = str(init_res.get("instructions") or "")
-                    mcp_instruction_tools = _parse_tools_from_instructions(mcp_instructions)
+                with mcp_lock:
+                    already_init = bool(mcp_state["initialized"])
+                if not already_init and not skip_mcp_handshake:
+                    _mcp_initialize_and_log(mcp_url, state=mcp_state, lock=mcp_lock)
                 # Resolve MCP name directly from initialize.instructions (including hashed aliases), without tools/list.
-                chosen = mcp_instruction_tools.get(tool_name)
+                with mcp_lock:
+                    instruction_tools = dict(mcp_state["instruction_tools"])  # type: ignore[arg-type]
+                chosen = instruction_tools.get(tool_name)
                 if not chosen:
                     if not mcp_tools:
                         mcp_tools = _mcp_list_tools(mcp_url)

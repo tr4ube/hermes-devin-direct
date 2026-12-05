@@ -1,6 +1,7 @@
 {
-  "timestamp_utc": "2026-12-05T15:50:05.438794+00:00",
+  "timestamp_utc": "2026-12-05T23:16:33.368666+00:00",
   "mode": "hermes",
+  "catalog": "large",
   "model": "swe-2-1-medium",
   "provider": "devin-direct",
   "hermes_context": {
@@ -28,7 +29,16 @@
       "tool_call"
     ],
     "has_deferred_bridge": true,
-    "system_prompt_chars": 7316,
+    "system_prompt_chars": 4036,
+    "catalog": "large",
+    "context_work_dir": "/home/tr4ube/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-XfS0zo/hermes-devin-direct-real-smoke-x7mgq650/smoke_work",
+    "synthetic_mcp_servers": [
+      "smoke_issues",
+      "smoke_calendar",
+      "smoke_docs",
+      "smoke_analytics"
+    ],
+    "synthetic_tool_count": 48,
     "enabled_toolsets": [
       "browser",
       "clarify",
@@ -42,6 +52,10 @@
       "memory",
       "session_search",
       "skills",
+      "smoke_analytics",
+      "smoke_calendar",
+      "smoke_docs",
+      "smoke_issues",
       "terminal",
       "todo",
       "tts",
@@ -53,15 +67,63 @@
       "catalog",
       "clarify"
     ],
-    "uncollapsed_tool_count": 21,
-    "deferred_tool_count": 4,
+    "uncollapsed_tool_count": 69,
+    "deferred_tool_count": 52,
     "deferred_tool_names": [
       "browser_vault",
+      "mcp__smoke_analytics__acknowledge_alert",
+      "mcp__smoke_analytics__create_alert",
+      "mcp__smoke_analytics__describe_table",
+      "mcp__smoke_analytics__export_csv",
+      "mcp__smoke_analytics__get_dashboard",
+      "mcp__smoke_analytics__get_metric_series",
+      "mcp__smoke_analytics__get_query_status",
+      "mcp__smoke_analytics__list_alerts",
+      "mcp__smoke_analytics__list_dashboards",
+      "mcp__smoke_analytics__list_metrics",
+      "mcp__smoke_analytics__list_tables",
+      "mcp__smoke_analytics__run_query",
+      "mcp__smoke_calendar__add_attendee",
+      "mcp__smoke_calendar__create_event",
+      "mcp__smoke_calendar__delete_event",
+      "mcp__smoke_calendar__find_free_slots",
+      "mcp__smoke_calendar__get_event",
+      "mcp__smoke_calendar__list_calendars",
+      "mcp__smoke_calendar__list_events",
+      "mcp__smoke_calendar__remove_attendee",
+      "mcp__smoke_calendar__rsvp_event",
+      "mcp__smoke_calendar__search_events",
+      "mcp__smoke_calendar__set_reminder",
+      "mcp__smoke_calendar__update_event",
+      "mcp__smoke_docs__add_comment",
+      "mcp__smoke_docs__create_page",
+      "mcp__smoke_docs__delete_page",
+      "mcp__smoke_docs__export_markdown",
+      "mcp__smoke_docs__get_page",
+      "mcp__smoke_docs__get_page_history",
+      "mcp__smoke_docs__list_attachments",
+      "mcp__smoke_docs__list_comments",
+      "mcp__smoke_docs__list_spaces",
+      "mcp__smoke_docs__move_page",
+      "mcp__smoke_docs__search_pages",
+      "mcp__smoke_docs__update_page",
+      "mcp__smoke_issues__add_label",
+      "mcp__smoke_issues__assign_issue",
+      "mcp__smoke_issues__close_issue",
+      "mcp__smoke_issues__comment_issue",
+      "mcp__smoke_issues__create_issue",
+      "mcp__smoke_issues__get_issue",
+      "mcp__smoke_issues__list_issues",
+      "mcp__smoke_issues__list_labels",
+      "mcp__smoke_issues__list_milestones",
+      "mcp__smoke_issues__reopen_issue",
+      "mcp__smoke_issues__search_issues",
+      "mcp__smoke_issues__update_issue",
       "process_manage",
       "session_search",
       "todo_list"
     ],
-    "tools_json_bytes": 36157
+    "tools_json_bytes": 40167
   },
   "setup_status": {
     "available": true,
@@ -75,12 +137,12 @@
     ]
   },
   "chat_turns": {
-    "turn1_seconds": 8.089,
-    "turn1_inference_seconds": 6.011,
-    "turn2_seconds": 6.416,
+    "turn1_seconds": 5.102,
+    "turn1_inference_seconds": 1.808,
+    "turn2_seconds": 1.312,
     "same_process": true,
-    "pid_turn1": 2406192,
-    "pid_turn2": 2406192,
+    "pid_turn1": 1494908,
+    "pid_turn2": 1494908,
     "turn1_reply": "にゃっほ〜♡",
     "turn2_reply": "秋！",
     "turn1_non_empty": true,
@@ -90,13 +152,13 @@
       "reasoning_chunks": 1
     },
     "turn2_stream_chunks": {
-      "text_chunks": 1,
+      "text_chunks": 2,
       "reasoning_chunks": 1
     },
     "turn1_usage": {
-      "prompt_tokens": 8492,
-      "completion_tokens": 57,
-      "total_tokens": 8549,
+      "prompt_tokens": 8479,
+      "completion_tokens": 61,
+      "total_tokens": 8540,
       "prompt_tokens_details": {
         "cached_tokens": 0
       },
@@ -105,40 +167,40 @@
       }
     },
     "turn2_usage": {
-      "prompt_tokens": 10854,
-      "completion_tokens": 19,
-      "total_tokens": 10873,
+      "prompt_tokens": 8579,
+      "completion_tokens": 21,
+      "total_tokens": 8600,
       "prompt_tokens_details": {
-        "cached_tokens": 0
+        "cached_tokens": 8416
       },
       "completion_tokens_details": {
         "reasoning_tokens": 0
       }
     },
-    "turn2_cached_tokens": 0,
+    "turn2_cached_tokens": 8416,
     "native_tool_calls": [],
     "denied_permissions": 0,
     "startup_timings": {
-      "popen_seconds": 0.0008,
-      "acp_initialize_seconds": 0.7592,
-      "acp_session_new_seconds": 1.3175,
+      "popen_seconds": 0.0023,
+      "acp_initialize_seconds": 0.9324,
+      "acp_session_new_seconds": 2.3582,
       "mcp_wait_seconds": 0.0,
-      "total_startup_seconds": 2.0778
+      "total_startup_seconds": 3.2945
     },
-    "mcp_handshake_seconds": 0.0052,
+    "mcp_handshake_seconds": 0.0136,
     "mcp_request_counts": {
       "server/discover": 1,
       "initialize": 1,
       "notifications/initialized": 1
     },
     "mcp_tools_list_calls": 0,
-    "mcp_instructions_chars": 9279,
-    "mcp_instructions_bytes": 9287,
-    "mcp_compact_tools_list_bytes": 6696,
-    "initial_prompt_bytes": 11003
+    "mcp_instructions_chars": 13875,
+    "mcp_instructions_bytes": 13883,
+    "mcp_compact_tools_list_bytes": 7429,
+    "initial_prompt_bytes": 10723
   },
   "date_tool_run": {
-    "total_seconds": 8.406,
+    "total_seconds": 8.138,
     "round_trips": 2,
     "total_hermes_tool_calls": 1,
     "tool_call_counts": {
@@ -150,30 +212,28 @@
     "tool_error_results": 0,
     "tool_invocations": [
       {
-        "id": "call_devin_07bddc0d062b421c",
+        "id": "call_devin_866e86169bfa4cdf",
         "name": "terminal",
         "arguments": {
-          "command": "date",
-          "workdir": "/home/tr4ube/src/hermes-devin-direct-wt-build",
-          "timeout": 10
+          "command": "date"
         },
         "is_error": false
       }
     ],
-    "final_reply": "2026年 12月  6日 日曜日 00:50:28 JST",
+    "final_reply": "2026年 12月 6日 日曜日 08:16:51 JST",
     "reply_non_empty": true,
-    "actual_date_output": "2026年 12月  6日 日曜日 00:50:28 JST",
+    "actual_date_output": "2026年 12月  6日 日曜日 08:16:51 JST",
     "devin_native_tool_calls": [],
     "devin_denied_permissions": 0,
     "devin_session_prompt_count": 1,
     "startup_timings": {
-      "popen_seconds": 0.0008,
-      "acp_initialize_seconds": 0.7185,
-      "acp_session_new_seconds": 1.3126,
+      "popen_seconds": 0.0023,
+      "acp_initialize_seconds": 0.7396,
+      "acp_session_new_seconds": 1.5534,
       "mcp_wait_seconds": 0.0,
-      "total_startup_seconds": 2.0322
+      "total_startup_seconds": 2.296
     },
-    "mcp_handshake_seconds": 0.0015,
+    "mcp_handshake_seconds": 0.0113,
     "mcp_request_counts": {
       "server/discover": 1,
       "initialize": 1,
@@ -181,15 +241,15 @@
       "tools/call": 1
     },
     "mcp_tools_list_calls": 0,
-    "mcp_instructions_chars": 9279,
-    "mcp_instructions_bytes": 9287,
-    "mcp_compact_tools_list_bytes": 6696,
-    "initial_prompt_bytes": 11014,
+    "mcp_instructions_chars": 13875,
+    "mcp_instructions_bytes": 13883,
+    "mcp_compact_tools_list_bytes": 7429,
+    "initial_prompt_bytes": 10734,
     "hermes_terminal_calls": 1,
     "reply_contains_date": true
   },
   "note_read_run": {
-    "total_seconds": 22.176,
+    "total_seconds": 6.852,
     "round_trips": 2,
     "total_hermes_tool_calls": 1,
     "tool_call_counts": {
@@ -201,10 +261,10 @@
     "tool_error_results": 0,
     "tool_invocations": [
       {
-        "id": "call_devin_08a546406cbb4a0c",
+        "id": "call_devin_f04146c0181343d0",
         "name": "read_file",
         "arguments": {
-          "path": "/home/tr4ube/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p25FSG/hermes-devin-direct-real-smoke-f9eng4fa/smoke_work/note.txt"
+          "path": "/home/tr4ube/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-XfS0zo/hermes-devin-direct-real-smoke-x7mgq650/smoke_work/note.txt"
         },
         "is_error": false
       }
@@ -216,13 +276,13 @@
     "devin_denied_permissions": 0,
     "devin_session_prompt_count": 1,
     "startup_timings": {
-      "popen_seconds": 0.0007,
-      "acp_initialize_seconds": 0.6724,
-      "acp_session_new_seconds": 1.3267,
+      "popen_seconds": 0.0053,
+      "acp_initialize_seconds": 0.9526,
+      "acp_session_new_seconds": 1.6565,
       "mcp_wait_seconds": 0.0,
-      "total_startup_seconds": 2.0001
+      "total_startup_seconds": 2.6176
     },
-    "mcp_handshake_seconds": 0.0026,
+    "mcp_handshake_seconds": 0.01,
     "mcp_request_counts": {
       "server/discover": 1,
       "initialize": 1,
@@ -230,18 +290,23 @@
       "tools/call": 1
     },
     "mcp_tools_list_calls": 0,
-    "mcp_instructions_chars": 9279,
-    "mcp_instructions_bytes": 9287,
-    "mcp_compact_tools_list_bytes": 6696,
-    "initial_prompt_bytes": 11122,
+    "mcp_instructions_chars": 13875,
+    "mcp_instructions_bytes": 13883,
+    "mcp_compact_tools_list_bytes": 7429,
+    "initial_prompt_bytes": 10842,
     "hermes_read_file_calls": 1,
     "expected_passphrase": "HERMES-SAKURA-7391",
     "passphrase_matched": true
   },
   "stats_telemetry": {
+    "exists": true,
     "record_count": 6,
+    "expected_record_count": 6,
+    "record_count_matches": true,
     "file_mode_octal": "0o600",
     "mode_is_0600": true,
+    "all_rows_valid": true,
+    "invalid_row_reasons": [],
     "no_body_text_leaked": true,
     "sample_first_record": {
       "tool_count": 20,
@@ -267,22 +332,22 @@
         "tool_describe",
         "tool_call"
       ],
-      "tools_json_bytes": 36157,
-      "system_prompt_chars": 7316,
-      "mcp_instructions_bytes": 9287,
-      "initial_prompt_bytes": 11003,
+      "tools_json_bytes": 40167,
+      "system_prompt_chars": 4036,
+      "mcp_instructions_bytes": 13883,
+      "initial_prompt_bytes": 10723,
       "called_tools": []
     }
   },
   "cleanup": {
     "spawned_pids": [
-      2406192,
-      2406567,
-      2407230
+      1494908,
+      1500911,
+      1508511
     ],
     "leftover_pids": [],
     "leftover_count": 0,
-    "user_devin_dirs_untouched": false,
+    "user_devin_dirs_untouched": true,
     "user_devin_dirs_untouched_during_acp": true
   }
 }

@@ -1,0 +1,158 @@
+{
+  "timestamp_utc": "2026-12-05T23:18:21.034616+00:00",
+  "model": "swe-2-1-medium",
+  "catalog": "large",
+  "shared_input": {
+    "tool_count": 19,
+    "tool_names": [
+      "browser_exec",
+      "delegate_task",
+      "execute_code",
+      "manage_connections",
+      "memory",
+      "patch",
+      "read_file",
+      "search_files",
+      "skill_manage",
+      "skill_view",
+      "skills_list",
+      "terminal",
+      "text_to_speech",
+      "web_extract",
+      "web_search",
+      "write_file",
+      "tool_search",
+      "tool_describe",
+      "tool_call"
+    ],
+    "uncollapsed_tool_count": 68,
+    "deferred_tool_count": 52,
+    "synthetic_mcp_servers": [
+      "smoke_issues",
+      "smoke_calendar",
+      "smoke_docs",
+      "smoke_analytics"
+    ],
+    "tools_json_bytes": 39290,
+    "system_prompt_chars": 4036,
+    "user_prompt": "terminal で date を実行して結果だけ教えて"
+  },
+  "old_revision_366be85": {
+    "revision": "366be85",
+    "date_tool_run": {
+      "total_seconds": 7.246,
+      "round_trips": 2,
+      "total_hermes_tool_calls": 1,
+      "tool_call_counts": {
+        "terminal": 1
+      },
+      "bridge_tool_calls": 0,
+      "does_not_exist_errors": 0,
+      "disallowed_command_errors": 0,
+      "tool_error_results": 0,
+      "tool_invocations": [
+        {
+          "id": "call_devin_1083bea4049b466b",
+          "name": "terminal",
+          "arguments": {
+            "command": "date"
+          },
+          "is_error": false
+        }
+      ],
+      "final_reply": "```\n2026年 12月  6日 日曜日 08:18:14 JST\n```",
+      "reply_non_empty": true,
+      "actual_date_output": "2026年 12月  6日 日曜日 08:18:14 JST",
+      "devin_native_tool_calls": [],
+      "devin_denied_permissions": 0,
+      "devin_session_prompt_count": 1,
+      "startup_timings": {
+        "popen_seconds": 0.0007,
+        "acp_initialize_seconds": 1.3488,
+        "acp_session_new_seconds": 1.3587,
+        "mcp_wait_seconds": 0.0,
+        "total_startup_seconds": 2.7086
+      },
+      "mcp_handshake_seconds": 0.0044,
+      "mcp_request_counts": {
+        "server/discover": 1,
+        "initialize": 1,
+        "notifications/initialized": 1,
+        "tools/call": 1
+      },
+      "mcp_tools_list_calls": 0,
+      "mcp_instructions_chars": 39159,
+      "mcp_instructions_bytes": 39229,
+      "mcp_compact_tools_list_bytes": 0,
+      "initial_prompt_bytes": 0,
+      "hermes_terminal_calls": 1,
+      "reply_contains_date": true
+    }
+  },
+  "new_revision_r3_fixes": {
+    "revision": "working_tree_after_r3_fixes",
+    "date_tool_run": {
+      "total_seconds": 5.56,
+      "round_trips": 2,
+      "total_hermes_tool_calls": 1,
+      "tool_call_counts": {
+        "terminal": 1
+      },
+      "bridge_tool_calls": 0,
+      "does_not_exist_errors": 0,
+      "disallowed_command_errors": 0,
+      "tool_error_results": 0,
+      "tool_invocations": [
+        {
+          "id": "call_devin_540226ac0236477c",
+          "name": "terminal",
+          "arguments": {
+            "command": "date"
+          },
+          "is_error": false
+        }
+      ],
+      "final_reply": "2026年 12月 6日 日曜日 08:18:19 JST",
+      "reply_non_empty": true,
+      "actual_date_output": "2026年 12月  6日 日曜日 08:18:19 JST",
+      "devin_native_tool_calls": [],
+      "devin_denied_permissions": 0,
+      "devin_session_prompt_count": 1,
+      "startup_timings": {
+        "popen_seconds": 0.0006,
+        "acp_initialize_seconds": 0.7686,
+        "acp_session_new_seconds": 1.4674,
+        "mcp_wait_seconds": 0.0,
+        "total_startup_seconds": 2.2369
+      },
+      "mcp_handshake_seconds": 0.0023,
+      "mcp_request_counts": {
+        "server/discover": 1,
+        "initialize": 1,
+        "notifications/initialized": 1,
+        "tools/call": 1
+      },
+      "mcp_tools_list_calls": 0,
+      "mcp_instructions_chars": 13486,
+      "mcp_instructions_bytes": 13492,
+      "mcp_compact_tools_list_bytes": 7133,
+      "initial_prompt_bytes": 10638,
+      "hermes_terminal_calls": 1,
+      "reply_contains_date": true
+    }
+  },
+  "summary": {
+    "old_mcp_instructions_bytes": 39229,
+    "new_mcp_instructions_bytes": 13492,
+    "old_mcp_compact_tools_list_bytes": 0,
+    "new_mcp_compact_tools_list_bytes": 7133,
+    "old_total_hermes_tool_calls": 1,
+    "old_bridge_tool_calls": 0,
+    "old_tool_error_results": 0,
+    "old_total_seconds": 7.246,
+    "new_total_hermes_tool_calls": 1,
+    "new_bridge_tool_calls": 0,
+    "new_tool_error_results": 0,
+    "new_total_seconds": 5.56
+  }
+}

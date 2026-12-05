@@ -1488,6 +1488,3 @@ def test_mcp_server_flushes_initialized_202_and_serves_compact_tools_list(direct
     finally:
         srv.close()
 
-
-
-
