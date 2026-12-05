@@ -1,0 +1,7 @@
+name: hermes-devin-direct
+kind: model-provider
+version: 0.1.0
+description: Use a Devin subscription directly in Hermes with Hermes-owned tools via loopback MCP and persistent ACP sessions
+author: Hermes contributors
+license: MIT
+requires_hermes: ">=0.21.4"

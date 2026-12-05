@@ -1,0 +1,1001 @@
+"""OpenAI-compatible direct Devin client with persistent sessions and parked MCP turns."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import inspect
+import json
+import logging
+import os
+import shlex
+import sys
+import threading
+import time
+import uuid
+import weakref
+from types import SimpleNamespace
+from typing import Any, Iterator
+
+try:
+    from .errors import (
+        DevinCancelledError,
+        DevinDirectError,
+        DevinProcessError,
+        DevinRefusalError,
+        DevinTimeoutError,
+    )
+    from .mcp_server import MCP_SERVER_NAME, MCP_TOOL_PREFIX, build_tool_manifest
+    from .session import DevinSession, _classify_acp_error
+except ImportError:
+    from errors import (
+        DevinCancelledError,
+        DevinDirectError,
+        DevinProcessError,
+        DevinRefusalError,
+        DevinTimeoutError,
+    )
+    from mcp_server import MCP_SERVER_NAME, MCP_TOOL_PREFIX, build_tool_manifest
+    from session import DevinSession, _classify_acp_error
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_COMMAND = "devin"
+DEFAULT_ARGS: tuple[str, ...] = ("acp",)
+COMMAND_ENV_VARS: tuple[str, ...] = ("HERMES_DEVIN_DIRECT_COMMAND", "HERMES_DEVIN_ACP_COMMAND", "DEVIN_CLI_PATH")
+ARGS_ENV_VAR = "HERMES_DEVIN_DIRECT_ARGS"
+IDLE_TIMEOUT_ENV_VAR = "HERMES_DEVIN_DIRECT_IDLE_TIMEOUT"
+DEFAULT_TIMEOUT_SECONDS = 300.0
+DEFAULT_IDLE_TIMEOUT_SECONDS = 300.0
+DEFAULT_MAX_SESSIONS = 8
+
+
+class Object(SimpleNamespace):
+    """Attribute-accessible dict mirror with ``model_dump`` matching OpenAI SDK shapes."""
+
+    def model_dump(self, **_: Any) -> dict[str, Any]:
+        def unpack(value: Any) -> Any:
+            if isinstance(value, Object):
+                return {k: unpack(v) for k, v in vars(value).items()}
+            if isinstance(value, list):
+                return [unpack(x) for x in value]
+            return copy.deepcopy(value)
+
+        return unpack(self)
+
+
+def obj(value: Any) -> Any:
+    if isinstance(value, dict):
+        return Object(**{k: obj(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return [obj(v) for v in value]
+    return value
+
+
+def _effective_timeout(timeout: Any, default: float = DEFAULT_TIMEOUT_SECONDS) -> float:
+    if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and timeout > 0:
+        return float(timeout)
+    candidates = [getattr(timeout, attr, None) for attr in ("read", "write", "connect", "pool", "timeout")]
+    valid = [float(v) for v in candidates if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0]
+    return max(valid) if valid else default
+
+
+def _canonical_json(raw: Any) -> str:
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return raw.strip()
+        return json.dumps(parsed, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    try:
+        return json.dumps(raw, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return str(raw)
+
+
+def _canonical_content(content: Any) -> Any:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[Any] = []
+        for item in content:
+            if isinstance(item, str):
+                if item.strip():
+                    parts.append(("text", item.strip()))
+            elif isinstance(item, dict):
+                kind = item.get("type")
+                if kind == "text":
+                    txt = str(item.get("text") or "").strip()
+                    if txt:
+                        parts.append(("text", txt))
+                elif kind == "image_url":
+                    url = (item.get("image_url") or {}).get("url") if isinstance(item.get("image_url"), dict) else ""
+                    parts.append(("image_url", str(url or "")))
+                else:
+                    parts.append(("block", _canonical_json(item)))
+        return tuple(parts)
+    if isinstance(content, dict):
+        return ("dict", _canonical_json(content))
+    return str(content).strip()
+
+
+def canonicalize_message(message: dict[str, Any]) -> tuple[Any, ...]:
+    """Stable hashable representation of one OpenAI chat message for prefix matching."""
+    role = str(message.get("role") or "").strip().lower()
+    if role == "assistant":
+        calls: list[tuple[str, str, str]] = []
+        for tc in message.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+            calls.append(
+                (
+                    str(tc.get("id") or ""),
+                    str(fn.get("name") or ""),
+                    _canonical_json(fn.get("arguments") or "{}"),
+                )
+            )
+        return ("assistant", _canonical_content(message.get("content")), tuple(calls))
+    if role == "tool":
+        return (
+            "tool",
+            str(message.get("tool_call_id") or ""),
+            _canonical_content(message.get("content")),
+            bool(message.get("is_error", False)),
+        )
+    return (role, _canonical_content(message.get("content")))
+
+
+def extract_system_and_history(
+    messages: list[dict[str, Any]] | None,
+) -> tuple[str, list[tuple[Any, ...]], list[dict[str, Any]]]:
+    """Split leading system/developer messages from the ordered conversation history."""
+    system_parts: list[str] = []
+    canonical_history: list[tuple[Any, ...]] = []
+    raw_history: list[dict[str, Any]] = []
+    seen_non_system = False
+    for msg in messages or []:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "").strip().lower()
+        if not seen_non_system and role in ("system", "developer"):
+            text = _render_text(msg.get("content"))
+            if text:
+                system_parts.append(text)
+            continue
+        seen_non_system = True
+        canonical_history.append(canonicalize_message(msg))
+        raw_history.append(msg)
+    return "\n\n".join(system_parts), canonical_history, raw_history
+
+
+def _render_text(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type") == "text":
+                parts.append(str(item.get("text") or ""))
+            elif isinstance(item, dict) and item.get("type") == "image_url":
+                url = (item.get("image_url") or {}).get("url") if isinstance(item.get("image_url"), dict) else ""
+                if isinstance(url, str) and url[:8].lower().startswith(("http://", "https://")):
+                    parts.append(f"[Image URL: {url}]")
+        return "\n".join(p for p in parts if p)
+    if isinstance(content, dict):
+        if isinstance(content.get("text"), str):
+            return content["text"]
+        return json.dumps(content, ensure_ascii=False)
+    return str(content)
+
+
+def _content_to_acp_blocks(content: Any) -> list[dict[str, Any]]:
+    """Convert OpenAI user message content into ACP prompt content blocks (text + base64 image)."""
+    if content is None:
+        return []
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}] if content else []
+    if isinstance(content, list):
+        blocks: list[dict[str, Any]] = []
+        for item in content:
+            if isinstance(item, str):
+                if item:
+                    blocks.append({"type": "text", "text": item})
+            elif isinstance(item, dict):
+                kind = item.get("type")
+                if kind == "text":
+                    text = str(item.get("text") or "")
+                    if text:
+                        blocks.append({"type": "text", "text": text})
+                elif kind == "image_url":
+                    url = (item.get("image_url") or {}).get("url") if isinstance(item.get("image_url"), dict) else ""
+                    if isinstance(url, str) and url.startswith("data:") and ";base64," in url:
+                        mime, b64 = url[5:].split(";base64,", 1)
+                        blocks.append({"type": "image", "data": b64, "mimeType": mime or "image/png"})
+                    elif isinstance(url, str) and url:
+                        blocks.append({"type": "text", "text": f"[Remote image URL: {url}]"})
+        return blocks
+    text = _render_text(content)
+    return [{"type": "text", "text": text}] if text else []
+
+
+def _tool_content_to_mcp_blocks(content: Any) -> list[dict[str, Any]]:
+    """Convert an OpenAI ``role: tool`` message's content into MCP tool result content blocks."""
+    if content is None:
+        return [{"type": "text", "text": ""}]
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    if isinstance(content, list):
+        blocks: list[dict[str, Any]] = []
+        for item in content:
+            if isinstance(item, str):
+                blocks.append({"type": "text", "text": item})
+            elif isinstance(item, dict):
+                kind = item.get("type")
+                if kind == "text":
+                    blocks.append({"type": "text", "text": str(item.get("text") or "")})
+                elif kind == "image_url":
+                    url = (item.get("image_url") or {}).get("url") if isinstance(item.get("image_url"), dict) else ""
+                    if isinstance(url, str) and url.startswith("data:") and ";base64," in url:
+                        mime, b64 = url[5:].split(";base64,", 1)
+                        blocks.append({"type": "image", "data": b64, "mimeType": mime or "image/png"})
+                    else:
+                        blocks.append({"type": "text", "text": str(url)})
+                else:
+                    blocks.append({"type": "text", "text": json.dumps(item, ensure_ascii=False)})
+        return blocks or [{"type": "text", "text": ""}]
+    return [{"type": "text", "text": _render_text(content)}]
+
+
+def _tool_bridge_instruction(manifest: list[dict[str, Any]]) -> str:
+    if not manifest:
+        return ""
+    names = ", ".join(item["name"] for item in manifest)
+    return (
+        "<hermes_tools_runtime>\n"
+        f"All tools available to you are provided by the `{MCP_SERVER_NAME}` MCP server ({names}).\n"
+        "Devin built-in tools are disabled; never call or invent `exec`, `read`, `edit`, `write`, `grep`, `glob`, or `skill`.\n"
+        f"Before calling a Hermes tool for the first time in this session, call `mcp_list_tools` with `{{\"server_name\": \"{MCP_SERVER_NAME}\"}}` "
+        f"to load their schemas, then call `{MCP_TOOL_PREFIX}<name>` directly.\n"
+        "</hermes_tools_runtime>"
+    )
+
+
+def build_fresh_prompt_blocks(
+    system_prompt: str,
+    raw_history: list[dict[str, Any]],
+    manifest: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Build the initial ``session/prompt`` content blocks for a brand-new Devin session."""
+    header_parts: list[str] = []
+    if system_prompt:
+        header_parts.append(f"<system_instructions>\n{system_prompt}\n</system_instructions>")
+    tool_note = _tool_bridge_instruction(manifest)
+    if tool_note:
+        header_parts.append(tool_note)
+
+    # Single initial user turn: pass header + user blocks cleanly (preserving images).
+    if len(raw_history) == 1 and str(raw_history[0].get("role") or "").lower() == "user":
+        user_blocks = _content_to_acp_blocks(raw_history[0].get("content"))
+        if header_parts:
+            prefix = "\n\n".join(header_parts)
+            if user_blocks and user_blocks[0].get("type") == "text":
+                merged = dict(user_blocks[0])
+                merged["text"] = f"{prefix}\n\n{merged['text']}"
+                return [merged, *user_blocks[1:]]
+            return [{"type": "text", "text": prefix}, *user_blocks]
+        return user_blocks or [{"type": "text", "text": ""}]
+
+    # Multi-turn history replay (e.g., after compaction, edit, model switch, or crash).
+    transcript_lines: list[str] = []
+    trailing_images: list[dict[str, Any]] = []
+    for idx, msg in enumerate(raw_history):
+        role = str(msg.get("role") or "user").strip().lower()
+        text = _render_text(msg.get("content"))
+        if role == "user":
+            if text:
+                transcript_lines.append(f"User:\n{text}")
+            if idx == len(raw_history) - 1:
+                for block in _content_to_acp_blocks(msg.get("content")):
+                    if block.get("type") == "image":
+                        trailing_images.append(block)
+        elif role == "assistant":
+            parts = [text] if text else []
+            for tc in msg.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                parts.append(f"[Tool call {tc.get('id', '')}: {fn.get('name', '')}({fn.get('arguments', '{}')})]")
+            if parts:
+                transcript_lines.append("Assistant:\n" + "\n".join(parts))
+        elif role == "tool":
+            call_id = msg.get("tool_call_id") or ""
+            transcript_lines.append(f"Tool result ({call_id}):\n{text}")
+        else:
+            if text:
+                transcript_lines.append(f"{role.capitalize()}:\n{text}")
+
+    body_parts = list(header_parts)
+    if transcript_lines:
+        body_parts.append("<conversation_history>\n" + "\n\n".join(transcript_lines) + "\n</conversation_history>")
+    body_parts.append("Continue the conversation from the latest message above.")
+    blocks: list[dict[str, Any]] = [{"type": "text", "text": "\n\n".join(body_parts)}]
+    blocks.extend(trailing_images)
+    return blocks
+
+
+def build_incremental_prompt_blocks(raw_delta: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Build incremental ``session/prompt`` blocks containing ONLY newly-added user message(s)."""
+    blocks: list[dict[str, Any]] = []
+    for msg in raw_delta:
+        blocks.extend(_content_to_acp_blocks(msg.get("content")))
+    return blocks or [{"type": "text", "text": ""}]
+
+
+def _normalize_usage(raw_usage: dict[str, Any] | None) -> dict[str, Any]:
+    usage = raw_usage if isinstance(raw_usage, dict) else {}
+    inp = int(usage.get("inputTokens") or usage.get("cognition.ai/inputTokens") or 0)
+    out = int(usage.get("outputTokens") or usage.get("cognition.ai/outputTokens") or 0)
+    total = int(usage.get("totalTokens") or usage.get("used") or (inp + out))
+    cached = int(usage.get("cachedReadTokens") or usage.get("cognition.ai/cachedReadTokens") or 0)
+    thought = int(usage.get("thoughtTokens") or 0)
+    return {
+        "prompt_tokens": inp,
+        "completion_tokens": out,
+        "total_tokens": total,
+        "prompt_tokens_details": {"cached_tokens": cached},
+        "completion_tokens_details": {"reasoning_tokens": thought},
+    }
+
+
+class _ActiveRequest:
+    """Tracks one in-flight ``create()`` call for cross-thread cancellation."""
+
+    def __init__(self, client: DevinDirectClient) -> None:
+        self.client = client
+        self.cancelled = threading.Event()
+        self.completed = False
+        self.session: DevinSession | None = None
+        self.stream: weakref.ref[Stream] | None = None
+        self.lock = threading.Lock()
+
+    def attach(self, session: DevinSession) -> None:
+        with self.lock:
+            self.session = session
+            already_cancelled = self.cancelled.is_set()
+        if already_cancelled:
+            self._kill_session(session)
+
+    def _kill_session(self, session: DevinSession) -> None:
+        session.send_cancel_best_effort()
+        session.close()
+        self.client._discard_session(session)
+
+    def cancel(self) -> None:
+        with self.lock:
+            if self.completed:
+                return
+            self.cancelled.set()
+            session = self.session
+        if session is not None:
+            self._kill_session(session)
+
+
+class Stream:
+    """OpenAI-compatible synchronous chunk iterator with safe early-close cancellation."""
+
+    def __init__(self, iterator: Iterator[Any], request: _ActiveRequest) -> None:
+        self._iterator = iterator
+        self._request = request
+        self._advancing = threading.Lock()
+        request.stream = weakref.ref(self)
+
+    def __iter__(self) -> Stream:
+        return self
+
+    def __next__(self) -> Any:
+        with self._advancing:
+            return next(self._iterator)
+
+    def close(self) -> None:
+        if not self._request.completed:
+            self._request.cancel()
+        if self._advancing.acquire(blocking=False):
+            try:
+                self._iterator.close()
+            finally:
+                self._advancing.release()
+
+    def __enter__(self) -> Stream:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+
+class AsyncStream:
+    """Async iterator wrapper over :class:`Stream` for Hermes async callers."""
+
+    def __init__(self, stream: Stream) -> None:
+        self._stream = stream
+
+    def __aiter__(self) -> AsyncStream:
+        return self
+
+    async def __anext__(self) -> Any:
+        def _advance() -> tuple[bool, Any]:
+            try:
+                return True, next(self._stream)
+            except StopIteration:
+                return False, None
+
+        try:
+            present, item = await asyncio.to_thread(_advance)
+        except asyncio.CancelledError:
+            self._stream.close()
+            raise
+        if not present:
+            raise StopAsyncIteration
+        return item
+
+    async def aclose(self) -> None:
+        self._stream.close()
+
+    async def __aenter__(self) -> AsyncStream:
+        return self
+
+    async def __aexit__(self, *_: Any) -> None:
+        await self.aclose()
+
+
+class DevinDirectClient:
+    """OpenAI chat-completions facade backed by persistent Devin ACP sessions."""
+
+    HERMES_SKIP_TRANSPORT_WRAP = True
+    HERMES_SKIP_ASYNC_WRAP = True
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        command: str | None = None,
+        args: list[str] | tuple[str, ...] | None = None,
+        acp_command: str | None = None,
+        acp_args: list[str] | tuple[str, ...] | None = None,
+        timeout: float | None = None,
+        idle_timeout: float | None = None,
+        max_sessions: int = DEFAULT_MAX_SESSIONS,
+        env: dict[str, str] | None = None,
+        **_: Any,
+    ) -> None:
+        self.api_key = api_key or "external-process"
+        self.base_url = base_url or "process://devin-direct"
+        self._explicit_env = dict(env) if env is not None else None
+        self._command = acp_command or command or self._resolve_command()
+        raw_args = acp_args if acp_args is not None else args
+        self._base_args = list(raw_args) if raw_args is not None else self._resolve_args()
+        self.timeout = _effective_timeout(timeout, DEFAULT_TIMEOUT_SECONDS)
+        self.idle_timeout = self._resolve_idle_timeout(idle_timeout)
+        self._max_sessions = max(1, int(max_sessions))
+
+        self._lock = threading.Lock()
+        self._sessions: list[DevinSession] = []
+        self._requests: set[_ActiveRequest] = set()
+        self._closed = threading.Event()
+        self._reaper_stop = threading.Event()
+        self._reaper_thread: threading.Thread | None = None
+        self.is_closed = False
+
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+
+    @staticmethod
+    def _resolve_command() -> str:
+        for var in COMMAND_ENV_VARS:
+            value = os.getenv(var, "").strip()
+            if value:
+                return value
+        return DEFAULT_COMMAND
+
+    @staticmethod
+    def _resolve_args() -> list[str]:
+        override = os.getenv(ARGS_ENV_VAR, "").strip()
+        return shlex.split(override) if override else list(DEFAULT_ARGS)
+
+    @staticmethod
+    def _resolve_idle_timeout(explicit: float | None) -> float:
+        if isinstance(explicit, (int, float)) and not isinstance(explicit, bool) and explicit > 0:
+            return float(explicit)
+        raw = os.getenv(IDLE_TIMEOUT_ENV_VAR, "").strip()
+        if raw:
+            try:
+                parsed = float(raw)
+                if parsed > 0:
+                    return parsed
+            except ValueError:
+                pass
+        return DEFAULT_IDLE_TIMEOUT_SECONDS
+
+    def _ensure_reaper(self) -> None:
+        if self._reaper_thread is not None and self._reaper_thread.is_alive():
+            return
+        self._reaper_stop.clear()
+        self._reaper_thread = threading.Thread(
+            target=self._reap_loop,
+            daemon=True,
+            name="devin-direct-idle-reaper",
+        )
+        self._reaper_thread.start()
+
+    def _reap_loop(self) -> None:
+        interval = max(0.05, min(self.idle_timeout / 2.0, 10.0))
+        while not self._reaper_stop.wait(interval):
+            self.reap_idle_sessions()
+            with self._lock:
+                if not self._sessions:
+                    return
+
+    def reap_idle_sessions(self) -> int:
+        """Close and remove any idle session that has exceeded ``self.idle_timeout``."""
+        now = time.monotonic()
+        expired: list[DevinSession] = []
+        with self._lock:
+            kept: list[DevinSession] = []
+            for session in self._sessions:
+                if not session.alive():
+                    expired.append(session)
+                elif not session.in_use and (now - session.last_used) >= self.idle_timeout:
+                    expired.append(session)
+                else:
+                    kept.append(session)
+            self._sessions = kept
+        for session in expired:
+            session.close()
+        return len(expired)
+
+    def _discard_session(self, session: DevinSession) -> None:
+        with self._lock:
+            if session in self._sessions:
+                self._sessions.remove(session)
+
+    def active_sessions(self) -> list[DevinSession]:
+        """Snapshot of currently tracked live sessions (primarily for diagnostics/tests)."""
+        with self._lock:
+            return [s for s in self._sessions if s.alive()]
+
+    def cancel(self) -> None:
+        """Cancel all in-flight requests and terminate their process trees immediately."""
+        with self._lock:
+            requests = tuple(self._requests)
+        for req in requests:
+            req.cancel()
+
+    def close(self) -> None:
+        """Terminate every active and idle Devin session owned by this client."""
+        self.is_closed = True
+        self._reaper_stop.set()
+        self.cancel()
+        with self._lock:
+            sessions = list(self._sessions)
+            self._sessions.clear()
+        for session in sessions:
+            session.close()
+
+    def create(self, **kwargs: Any) -> Any:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            caller_flags = sys._getframe(1).f_code.co_flags
+            if caller_flags & (inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR | inspect.CO_ITERABLE_COROUTINE):
+                return self._acreate(**kwargs)
+        return self._create(**kwargs)
+
+    async def _acreate(self, **kwargs: Any) -> Any:
+        request = self._register_request()
+        try:
+            result = await asyncio.to_thread(self._create, request, **kwargs)
+            return AsyncStream(result) if kwargs.get("stream") else result
+        except asyncio.CancelledError:
+            request.cancel()
+            with self._lock:
+                self._requests.discard(request)
+            raise
+
+    def _register_request(self) -> _ActiveRequest:
+        request = _ActiveRequest(self)
+        with self._lock:
+            self._requests.add(request)
+        return request
+
+    def _create(self, request: _ActiveRequest | None = None, **kwargs: Any) -> Any:
+        request = request or self._register_request()
+        stream = Stream(self._run_request(request, kwargs), request)
+        if kwargs.get("stream"):
+            return stream
+        try:
+            final_response = None
+            for chunk in stream:
+                if hasattr(chunk, "_response"):
+                    final_response = chunk._response
+            if final_response is None:
+                raise DevinProcessError("Devin stream ended without a final response.", status_code=502)
+            return final_response
+        finally:
+            stream.close()
+
+    def _acquire_session(
+        self,
+        *,
+        model: str,
+        system_prompt: str,
+        canonical_history: list[tuple[Any, ...]],
+        raw_history: list[dict[str, Any]],
+        tools_manifest: list[dict[str, Any]],
+        mcp_to_hermes: dict[str, str],
+        tools_signature: str,
+        hermes_session_id: str | None,
+        timeout: float,
+        request: _ActiveRequest,
+    ) -> tuple[DevinSession, str, list[tuple[Any, ...]], list[dict[str, Any]]]:
+        """Match an existing live session by exact history prefix, or spawn a fresh one."""
+        evicted: list[DevinSession] = []
+        matched: DevinSession | None = None
+        mode = "fresh"
+        delta_canon: list[tuple[Any, ...]] = canonical_history
+        delta_raw: list[dict[str, Any]] = raw_history
+
+        with self._lock:
+            # Drop any dead sessions first.
+            alive_sessions: list[DevinSession] = []
+            for s in self._sessions:
+                if s.alive():
+                    alive_sessions.append(s)
+                else:
+                    evicted.append(s)
+            self._sessions = alive_sessions
+
+            best_len = -1
+            for s in self._sessions:
+                if s.in_use:
+                    continue
+                if s.model != model or s.system_prompt != system_prompt or s.tools_signature != tools_signature:
+                    continue
+                if hermes_session_id is not None:
+                    if s.hermes_session_id != hermes_session_id:
+                        continue
+                elif s.hermes_session_id is not None:
+                    continue
+                synced_len = len(s.synced_history)
+                if synced_len == 0 or len(canonical_history) <= synced_len:
+                    continue
+                if canonical_history[:synced_len] != s.synced_history:
+                    continue
+                cand_delta = canonical_history[synced_len:]
+                if s.is_parked:
+                    # Parked turn continuation: tail must be tool results covering every parked call.
+                    if not all(item[0] == "tool" for item in cand_delta):
+                        continue
+                    supplied_ids = {item[1] for item in cand_delta}
+                    if not s.parked_call_ids.issubset(supplied_ids):
+                        continue
+                    cand_mode = "parked"
+                else:
+                    # Idle session continuation: tail must be new user message(s).
+                    if not all(item[0] == "user" for item in cand_delta):
+                        continue
+                    cand_mode = "continue"
+                if synced_len > best_len or (
+                    synced_len == best_len and matched is not None and s.last_used > matched.last_used
+                ):
+                    best_len = synced_len
+                    matched = s
+                    mode = cand_mode
+                    delta_canon = cand_delta
+                    delta_raw = raw_history[synced_len:]
+
+            if matched is not None:
+                matched.in_use = True
+                matched.last_used = time.monotonic()
+            else:
+                # Reclaim stale diverged sessions for the same Hermes session or abandoned parked calls.
+                remaining: list[DevinSession] = []
+                first_msg = canonical_history[0] if canonical_history else None
+                for s in self._sessions:
+                    if not s.in_use and hermes_session_id is not None and s.hermes_session_id == hermes_session_id:
+                        evicted.append(s)
+                    elif (
+                        not s.in_use
+                        and s.is_parked
+                        and s.system_prompt == system_prompt
+                        and s.synced_history
+                        and s.synced_history[0] == first_msg
+                    ):
+                        evicted.append(s)
+                    else:
+                        remaining.append(s)
+                # Enforce max_sessions by evicting oldest idle sessions.
+                while len(remaining) >= self._max_sessions:
+                    idle_candidates = [s for s in remaining if not s.in_use]
+                    if not idle_candidates:
+                        break
+                    oldest = min(idle_candidates, key=lambda s: s.last_used)
+                    remaining.remove(oldest)
+                    evicted.append(oldest)
+                self._sessions = remaining
+
+        for stale in evicted:
+            stale.close()
+
+        if matched is not None:
+            request.attach(matched)
+            return matched, mode, delta_canon, delta_raw
+
+        if request.cancelled.is_set():
+            raise DevinCancelledError("Devin request cancelled.", status_code=499)
+
+        new_session = DevinSession(
+            command=self._command,
+            base_args=self._base_args,
+            model=model,
+            system_prompt=system_prompt,
+            tools_manifest=tools_manifest,
+            mcp_to_hermes=mcp_to_hermes,
+            tools_signature=tools_signature,
+            hermes_session_id=hermes_session_id,
+            explicit_env=self._explicit_env,
+            startup_timeout=min(timeout, 60.0),
+        )
+        new_session.in_use = True
+        new_session.last_used = time.monotonic()
+        with self._lock:
+            self._sessions.append(new_session)
+            self._ensure_reaper()
+        request.attach(new_session)
+        return new_session, "fresh", canonical_history, raw_history
+
+    def _chunk(
+        self,
+        model: str,
+        delta: dict[str, Any],
+        *,
+        finish_reason: str | None = None,
+        usage: dict[str, Any] | None = None,
+        chunk_id: str | None = None,
+    ) -> Object:
+        return obj(
+            {
+                "id": chunk_id or f"chatcmpl-devin-{uuid.uuid4().hex[:12]}",
+                "object": "chat.completion.chunk",
+                "created": int(time.time()),
+                "model": model,
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+                "usage": usage,
+            }
+        )
+
+    def _run_request(self, request: _ActiveRequest, kwargs: dict[str, Any]) -> Iterator[Object]:
+        model = str(kwargs.get("model") or "devin-direct").strip() or "devin-direct"
+        messages = kwargs.get("messages") or []
+        tools = kwargs.get("tools")
+        timeout = _effective_timeout(kwargs.get("timeout"), self.timeout)
+        hermes_session_id = kwargs.get("hermes_session_id")
+        if not isinstance(hermes_session_id, str) or not hermes_session_id.strip():
+            hermes_session_id = None
+        hermes_auxiliary = bool(kwargs.get("hermes_auxiliary", False))
+
+        system_prompt, canonical_history, raw_history = extract_system_and_history(messages)
+        manifest, _hermes_to_mcp, mcp_to_hermes, tools_signature = build_tool_manifest(tools)
+
+        session: DevinSession | None = None
+        keep_session = False
+        try:
+            session, mode, delta_canon, delta_raw = self._acquire_session(
+                model=model,
+                system_prompt=system_prompt,
+                canonical_history=canonical_history,
+                raw_history=raw_history,
+                tools_manifest=manifest,
+                mcp_to_hermes=mcp_to_hermes,
+                tools_signature=tools_signature,
+                hermes_session_id=hermes_session_id,
+                timeout=timeout,
+                request=request,
+            )
+
+            deadline = time.monotonic() + timeout
+            chunk_id = f"chatcmpl-devin-{uuid.uuid4().hex[:12]}"
+
+            if mode == "parked":
+                # Deliver Hermes' tool results to parked HTTP MCP handlers and resume the same turn.
+                results_map: dict[str, tuple[list[dict[str, Any]], bool]] = {}
+                for msg in delta_raw:
+                    call_id = str(msg.get("tool_call_id") or "")
+                    if call_id:
+                        results_map[call_id] = (
+                            _tool_content_to_mcp_blocks(msg.get("content")),
+                            bool(msg.get("is_error", False)),
+                        )
+                session.synced_history.extend(delta_canon)
+                session.deliver_tool_results(results_map)
+            elif mode == "continue":
+                prompt_blocks = build_incremental_prompt_blocks(delta_raw)
+                session.synced_history.extend(delta_canon)
+                session.start_prompt(prompt_blocks)
+            else:
+                prompt_blocks = build_fresh_prompt_blocks(system_prompt, raw_history, manifest)
+                session.synced_history = list(canonical_history)
+                session.start_prompt(prompt_blocks)
+
+            text_parts: list[str] = []
+            reasoning_parts: list[str] = []
+            latest_usage: dict[str, Any] = {}
+
+            while True:
+                kind, payload = session.next_turn_event(deadline=deadline, cancelled=request.cancelled)
+
+                if kind == "update":
+                    deadline = time.monotonic() + timeout
+                    update_type = str(payload.get("sessionUpdate") or "")
+                    if update_type == "agent_message_chunk":
+                        content = payload.get("content")
+                        chunk_text = str(content.get("text") or "") if isinstance(content, dict) else ""
+                        if chunk_text:
+                            text_parts.append(chunk_text)
+                            yield self._chunk(model, {"content": chunk_text}, chunk_id=chunk_id)
+                    elif update_type == "agent_thought_chunk":
+                        content = payload.get("content")
+                        chunk_text = str(content.get("text") or "") if isinstance(content, dict) else ""
+                        if chunk_text:
+                            reasoning_parts.append(chunk_text)
+                            yield self._chunk(model, {"reasoning_content": chunk_text}, chunk_id=chunk_id)
+                    elif update_type == "usage_update":
+                        meta = payload.get("_meta") if isinstance(payload.get("_meta"), dict) else {}
+                        latest_usage = {**payload, **meta}
+                    elif update_type in ("tool_call", "tool_call_update"):
+                        # Keepalive delta so Hermes' streaming stale watchdog sees progress during MCP discovery.
+                        yield self._chunk(model, {}, chunk_id=chunk_id)
+                    continue
+
+                if kind == "tool_call":
+                    batch, trailing_updates = session.drain_concurrent_tool_calls(payload)
+                    for upd in trailing_updates:
+                        u_type = str(upd.get("sessionUpdate") or "")
+                        if u_type == "agent_message_chunk":
+                            c = upd.get("content")
+                            txt = str(c.get("text") or "") if isinstance(c, dict) else ""
+                            if txt:
+                                text_parts.append(txt)
+                                yield self._chunk(model, {"content": txt}, chunk_id=chunk_id)
+                        elif u_type == "agent_thought_chunk":
+                            c = upd.get("content")
+                            txt = str(c.get("text") or "") if isinstance(c, dict) else ""
+                            if txt:
+                                reasoning_parts.append(txt)
+                                yield self._chunk(model, {"reasoning_content": txt}, chunk_id=chunk_id)
+                        elif u_type == "usage_update":
+                            meta = upd.get("_meta") if isinstance(upd.get("_meta"), dict) else {}
+                            latest_usage = {**upd, **meta}
+                    tool_calls = [call.to_openai_tool_call() for call in batch]
+                    full_text = "".join(text_parts)
+                    full_reasoning = "".join(reasoning_parts) or None
+
+                    assistant_msg = {
+                        "role": "assistant",
+                        "content": full_text or None,
+                        "tool_calls": tool_calls,
+                        "reasoning_content": full_reasoning,
+                        "reasoning": full_reasoning,
+                        "reasoning_details": None,
+                    }
+                    session.synced_history.append(canonicalize_message(assistant_msg))
+
+                    tool_deltas = [
+                        {
+                            "index": idx,
+                            "id": tc["id"],
+                            "type": "function",
+                            "function": {
+                                "name": tc["function"]["name"],
+                                "arguments": tc["function"]["arguments"],
+                            },
+                        }
+                        for idx, tc in enumerate(tool_calls)
+                    ]
+                    usage = _normalize_usage(latest_usage)
+                    response = obj(
+                        {
+                            "id": chunk_id,
+                            "object": "chat.completion",
+                            "created": int(time.time()),
+                            "model": model,
+                            "choices": [{"index": 0, "finish_reason": "tool_calls", "message": assistant_msg}],
+                            "usage": usage,
+                        }
+                    )
+                    final_chunk = self._chunk(
+                        model,
+                        {"content": None, "tool_calls": tool_deltas},
+                        finish_reason="tool_calls",
+                        usage=usage,
+                        chunk_id=chunk_id,
+                    )
+                    final_chunk._response = response
+                    keep_session = True
+                    request.completed = True
+                    yield final_chunk
+                    return
+
+                if kind == "prompt_done":
+                    session.clear_in_flight()
+                    if "error" in payload:
+                        raise _classify_acp_error("session/prompt", payload.get("error"), command=self._command)
+                    result = payload.get("result") if isinstance(payload.get("result"), dict) else {}
+                    stop_reason = str(result.get("stopReason") or "end_turn")
+                    if stop_reason == "refusal":
+                        detail = "".join(text_parts).strip() or "Devin refused this request."
+                        raise DevinRefusalError(detail, status_code=400)
+                    if stop_reason == "cancelled":
+                        raise DevinCancelledError("Devin request was cancelled.", status_code=499)
+
+                    full_text = "".join(text_parts)
+                    full_reasoning = "".join(reasoning_parts) or None
+                    finish_reason = "length" if stop_reason in ("max_tokens", "max_turn_requests") else "stop"
+                    usage_raw = result.get("usage") if isinstance(result.get("usage"), dict) else latest_usage
+                    usage = _normalize_usage(usage_raw)
+
+                    assistant_msg = {
+                        "role": "assistant",
+                        "content": full_text,
+                        "tool_calls": None,
+                        "reasoning_content": full_reasoning,
+                        "reasoning": full_reasoning,
+                        "reasoning_details": None,
+                    }
+                    session.synced_history.append(canonicalize_message(assistant_msg))
+
+                    response = obj(
+                        {
+                            "id": chunk_id,
+                            "object": "chat.completion",
+                            "created": int(time.time()),
+                            "model": model,
+                            "choices": [{"index": 0, "finish_reason": finish_reason, "message": assistant_msg}],
+                            "usage": usage,
+                        }
+                    )
+                    final_chunk = self._chunk(
+                        model,
+                        {"content": None},
+                        finish_reason=finish_reason,
+                        usage=usage,
+                        chunk_id=chunk_id,
+                    )
+                    final_chunk._response = response
+                    keep_session = not hermes_auxiliary
+                    request.completed = True
+                    yield final_chunk
+                    return
+
+                if kind == "eof":
+                    if request.cancelled.is_set():
+                        raise DevinCancelledError("Devin request cancelled.", status_code=499)
+                    raise session._eof_error("session/prompt")
+        finally:
+            with self._lock:
+                self._requests.discard(request)
+                if session is not None:
+                    session.in_use = False
+                    session.last_used = time.monotonic()
+                    if not keep_session or request.cancelled.is_set():
+                        if session in self._sessions:
+                            self._sessions.remove(session)
+            if session is not None and (not keep_session or request.cancelled.is_set()):
+                session.close()
