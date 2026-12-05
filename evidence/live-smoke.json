@@ -1,0 +1,63 @@
+{
+  "timestamp_utc": "2026-12-05T14:20:16.296393+00:00",
+  "model": "swe-2-1-medium",
+  "provider": "devin-direct",
+  "setup_status": {
+    "available": true,
+    "logged_in": true,
+    "plan": "Devin subscription",
+    "detail": "Devin CLI is authenticated.",
+    "login_command": [
+      "/home/tr4ube/.local/bin/devin",
+      "auth",
+      "login"
+    ]
+  },
+  "greeting": {
+    "turn1_seconds": 4.945,
+    "turn2_seconds": 1.928,
+    "same_process": true,
+    "pid": 4131870,
+    "turn1_reply": "こんにちは！",
+    "turn2_reply": "春",
+    "turn1_stream_chunks": {
+      "text_chunks": 2,
+      "reasoning_chunks": 1
+    },
+    "turn2_stream_chunks": {
+      "text_chunks": 1,
+      "reasoning_chunks": 1
+    },
+    "turn2_cached_tokens": 5920,
+    "native_tool_calls": [],
+    "denied_permissions": 0
+  },
+  "date_tool_run": {
+    "total_seconds": 8.674,
+    "round_trips": 2,
+    "hermes_terminal_calls": 1,
+    "does_not_exist_errors": 0,
+    "tool_invocations": [
+      {
+        "id": "call_devin_904e9879c8d1402b",
+        "name": "terminal",
+        "arguments": {
+          "command": "date"
+        }
+      }
+    ],
+    "final_reply": "2026年 12月  5日 土曜日 23:20:32 JST",
+    "devin_native_tool_calls": [],
+    "devin_denied_permissions": 0,
+    "devin_session_prompt_count": 1
+  },
+  "cleanup": {
+    "spawned_pids": [
+      4131870,
+      4137632
+    ],
+    "leftover_pids": [],
+    "leftover_count": 0,
+    "user_devin_dirs_untouched": true
+  }
+}
