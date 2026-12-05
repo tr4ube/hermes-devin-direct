@@ -1,0 +1,9 @@
+idless requests: same_first_reply True active_after_a 1 active_after_follow 2 A pid 767885 B pid 767982 followup ['pid=767982', 'turn=2']
+B first call: A terminated True A alive False
+cancel after tool_calls: A alive False A handler waiting False B alive True B handler waiting True
+parked idle: exited True handler released True
+denied original process alive True
+steer original process alive False
+model original process alive False
+normal child env has dummy GH_TOKEN: False
+env helper failure retains dummy GH_TOKEN: True

@@ -1,5 +1,5 @@
 {
-  "timestamp_utc": "2026-12-05T14:20:16.296393+00:00",
+  "timestamp_utc": "2026-12-05T14:43:02.973966+00:00",
   "model": "swe-2-1-medium",
   "provider": "devin-direct",
   "setup_status": {
@@ -14,12 +14,14 @@
     ]
   },
   "greeting": {
-    "turn1_seconds": 4.945,
-    "turn2_seconds": 1.928,
+    "turn1_seconds": 5.769,
+    "turn2_seconds": 4.847,
     "same_process": true,
-    "pid": 4131870,
+    "pid": 875611,
+    "pid_turn1": 875611,
+    "pid_turn2": 875611,
     "turn1_reply": "こんにちは！",
-    "turn2_reply": "春",
+    "turn2_reply": "春。",
     "turn1_stream_chunks": {
       "text_chunks": 2,
       "reasoning_chunks": 1
@@ -33,31 +35,33 @@
     "denied_permissions": 0
   },
   "date_tool_run": {
-    "total_seconds": 8.674,
+    "total_seconds": 10.712,
     "round_trips": 2,
     "hermes_terminal_calls": 1,
     "does_not_exist_errors": 0,
+    "disallowed_command_errors": 0,
     "tool_invocations": [
       {
-        "id": "call_devin_904e9879c8d1402b",
+        "id": "call_devin_fdffe04b1e17433c",
         "name": "terminal",
         "arguments": {
           "command": "date"
         }
       }
     ],
-    "final_reply": "2026年 12月  5日 土曜日 23:20:32 JST",
+    "final_reply": "2026年 12月  5日 土曜日 23:43:23 JST",
     "devin_native_tool_calls": [],
     "devin_denied_permissions": 0,
     "devin_session_prompt_count": 1
   },
   "cleanup": {
     "spawned_pids": [
-      4131870,
-      4137632
+      875611,
+      878777
     ],
     "leftover_pids": [],
     "leftover_count": 0,
-    "user_devin_dirs_untouched": true
+    "user_devin_dirs_untouched": false,
+    "user_devin_dirs_untouched_during_acp": true
   }
 }

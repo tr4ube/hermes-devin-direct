@@ -127,7 +127,9 @@ def test_mcp_tool_call_parks_turn_and_resumes_same_turn(direct_module, fake_dire
             {"role": "system", "content": "You are Hermes."},
             {"role": "user", "content": 'CALL_TOOL:terminal:{"command":"date"}'},
         ]
-        r1 = client.chat.completions.create(model="swe-2-1-medium", messages=msgs, tools=tools, timeout=15)
+        r1 = client.chat.completions.create(
+            model="swe-2-1-medium", messages=msgs, tools=tools, hermes_session_id="sess-parked-1", timeout=15
+        )
         assert r1.choices[0].finish_reason == "tool_calls"
         assert r1.choices[0].message.content == "Running tool..."
         assert r1.choices[0].message.reasoning_content == "calling terminal"
@@ -149,7 +151,9 @@ def test_mcp_tool_call_parks_turn_and_resumes_same_turn(direct_module, fake_dire
             },
             {"role": "tool", "tool_call_id": call_id, "content": "Sat Dec 5 23:10:00 JST 2026"},
         ]
-        r2 = client.chat.completions.create(model="swe-2-1-medium", messages=msgs2, tools=tools, timeout=15)
+        r2 = client.chat.completions.create(
+            model="swe-2-1-medium", messages=msgs2, tools=tools, hermes_session_id="sess-parked-1", timeout=15
+        )
         assert r2.choices[0].finish_reason == "stop"
         assert r2.choices[0].message.content == "tool_output=Sat Dec 5 23:10:00 JST 2026"
         assert r2.usage.prompt_tokens_details.cached_tokens == 80
@@ -174,7 +178,9 @@ def test_long_tool_name_aliases_and_maps_back_to_original_name(direct_module, fa
     try:
         tools = [_sample_tool(long_name)]
         msgs = [{"role": "user", "content": f'CALL_TOOL:{long_name}:{{"command":"echo ok"}}'}]
-        r1 = client.chat.completions.create(model="swe-2-1-medium", messages=msgs, tools=tools, timeout=15)
+        r1 = client.chat.completions.create(
+            model="swe-2-1-medium", messages=msgs, tools=tools, hermes_session_id="sess-long-alias", timeout=15
+        )
         assert r1.choices[0].finish_reason == "tool_calls"
         tc = r1.choices[0].message.tool_calls[0]
         assert tc.function.name == long_name  # Mapped back from alias to original Hermes name!
@@ -184,7 +190,9 @@ def test_long_tool_name_aliases_and_maps_back_to_original_name(direct_module, fa
             {"role": "assistant", "content": r1.choices[0].message.content, "tool_calls": [tc.model_dump()]},
             {"role": "tool", "tool_call_id": tc.id, "content": "ok"},
         ]
-        r2 = client.chat.completions.create(model="swe-2-1-medium", messages=msgs2, tools=tools, timeout=15)
+        r2 = client.chat.completions.create(
+            model="swe-2-1-medium", messages=msgs2, tools=tools, hermes_session_id="sess-long-alias", timeout=15
+        )
         assert r2.choices[0].message.content == "tool_output=ok"
     finally:
         client.close()
@@ -196,7 +204,9 @@ def test_two_sequential_mcp_calls_inside_single_turn(direct_module, fake_direct_
         tools = [_sample_tool("tool_a"), _sample_tool("tool_b")]
         msgs = [{"role": "user", "content": "CALL_TWO_TOOLS:tool_a:tool_b"}]
 
-        r1 = client.chat.completions.create(model="swe-2-1-medium", messages=msgs, tools=tools, timeout=15)
+        r1 = client.chat.completions.create(
+            model="swe-2-1-medium", messages=msgs, tools=tools, hermes_session_id="sess-two-tools", timeout=15
+        )
         assert r1.choices[0].finish_reason == "tool_calls"
         tc1 = r1.choices[0].message.tool_calls[0]
         assert tc1.function.name == "tool_a"
@@ -205,7 +215,9 @@ def test_two_sequential_mcp_calls_inside_single_turn(direct_module, fake_direct_
             {"role": "assistant", "content": r1.choices[0].message.content, "tool_calls": [tc1.model_dump()]},
             {"role": "tool", "tool_call_id": tc1.id, "content": "A_RES"},
         ])
-        r2 = client.chat.completions.create(model="swe-2-1-medium", messages=msgs, tools=tools, timeout=15)
+        r2 = client.chat.completions.create(
+            model="swe-2-1-medium", messages=msgs, tools=tools, hermes_session_id="sess-two-tools", timeout=15
+        )
         assert r2.choices[0].finish_reason == "tool_calls"
         tc2 = r2.choices[0].message.tool_calls[0]
         assert tc2.function.name == "tool_b"
@@ -214,7 +226,9 @@ def test_two_sequential_mcp_calls_inside_single_turn(direct_module, fake_direct_
             {"role": "assistant", "content": r2.choices[0].message.content, "tool_calls": [tc2.model_dump()]},
             {"role": "tool", "tool_call_id": tc2.id, "content": "B_RES"},
         ])
-        r3 = client.chat.completions.create(model="swe-2-1-medium", messages=msgs, tools=tools, timeout=15)
+        r3 = client.chat.completions.create(
+            model="swe-2-1-medium", messages=msgs, tools=tools, hermes_session_id="sess-two-tools", timeout=15
+        )
         assert r3.choices[0].finish_reason == "stop"
         assert r3.choices[0].message.content == "both:A_RES+B_RES"
 
@@ -232,11 +246,15 @@ def test_second_turn_reuses_same_process_and_sends_only_delta(direct_module, fak
     try:
         sys_msg = {"role": "system", "content": "UNIQUE_SYSTEM_PROMPT_MARKER"}
         u1 = {"role": "user", "content": "first message"}
-        r1 = client.chat.completions.create(model="swe-2-1-medium", messages=[sys_msg, u1], timeout=15)
+        r1 = client.chat.completions.create(
+            model="swe-2-1-medium", messages=[sys_msg, u1], hermes_session_id="sess-delta", timeout=15
+        )
         a1 = {"role": "assistant", "content": r1.choices[0].message.content}
 
         u2 = {"role": "user", "content": "second message"}
-        r2 = client.chat.completions.create(model="swe-2-1-medium", messages=[sys_msg, u1, a1, u2], timeout=15)
+        r2 = client.chat.completions.create(
+            model="swe-2-1-medium", messages=[sys_msg, u1, a1, u2], hermes_session_id="sess-delta", timeout=15
+        )
         assert "turn=2" in r2.choices[0].message.content
 
         ev = _events(fake_direct_devin.log)
@@ -338,6 +356,7 @@ def test_idle_timeout_reaps_abandoned_session(direct_module, fake_direct_devin):
         client.chat.completions.create(
             model="swe-2-1-medium",
             messages=[{"role": "user", "content": "hi"}],
+            hermes_session_id="sess-idle",
             timeout=15,
         )
         sessions = client.active_sessions()
@@ -366,10 +385,14 @@ def test_two_concurrent_conversations_do_not_mix(direct_module, fake_direct_devi
         def _conv(tag: str):
             sys_m = {"role": "system", "content": f"SYS_{tag}"}
             u1 = {"role": "user", "content": f"SLEEP:0.15 hello_{tag}_1"}
-            r1 = client.chat.completions.create(model="swe-2-1-medium", messages=[sys_m, u1], timeout=15)
+            r1 = client.chat.completions.create(
+                model="swe-2-1-medium", messages=[sys_m, u1], hermes_session_id=f"conv-{tag}", timeout=15
+            )
             a1 = {"role": "assistant", "content": r1.choices[0].message.content}
             u2 = {"role": "user", "content": f"followup_{tag}_2"}
-            r2 = client.chat.completions.create(model="swe-2-1-medium", messages=[sys_m, u1, a1, u2], timeout=15)
+            r2 = client.chat.completions.create(
+                model="swe-2-1-medium", messages=[sys_m, u1, a1, u2], hermes_session_id=f"conv-{tag}", timeout=15
+            )
             results[tag] = (r1.choices[0].message.content, r2.choices[0].message.content)
 
         t_a = threading.Thread(target=_conv, args=("ALPHA",))
@@ -405,6 +428,7 @@ def test_builtin_tools_disabled_in_config_and_requests_denied(direct_module, fak
             model="swe-2-1-medium",
             messages=[{"role": "user", "content": "ASK_BUILTIN_EXEC"}],
             tools=[_sample_tool("terminal")],
+            hermes_session_id="sess-builtin",
             timeout=15,
         )
         assert "reject_once" in r.choices[0].message.content
@@ -613,7 +637,9 @@ def test_crashed_session_rebuilds_cleanly_on_next_turn(direct_module, fake_direc
     client = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path))
     try:
         u1 = {"role": "user", "content": "turn one"}
-        r1 = client.chat.completions.create(model="swe-2-1-medium", messages=[u1], timeout=15)
+        r1 = client.chat.completions.create(
+            model="swe-2-1-medium", messages=[u1], hermes_session_id="sess-crash", timeout=15
+        )
         a1 = {"role": "assistant", "content": r1.choices[0].message.content}
         old_session = client.active_sessions()[0]
         old_pid = old_session.pid
@@ -622,7 +648,9 @@ def test_crashed_session_rebuilds_cleanly_on_next_turn(direct_module, fake_direc
         old_session.process.wait(timeout=3)
 
         u2 = {"role": "user", "content": "turn two after crash"}
-        r2 = client.chat.completions.create(model="swe-2-1-medium", messages=[u1, a1, u2], timeout=15)
+        r2 = client.chat.completions.create(
+            model="swe-2-1-medium", messages=[u1, a1, u2], hermes_session_id="sess-crash", timeout=15
+        )
         assert "turn=1" in r2.choices[0].message.content
         new_pid = client.active_sessions()[0].pid
         assert new_pid != old_pid
@@ -692,4 +720,289 @@ def test_classify_api_error_maps_all_devin_direct_errors(direct_module):
     assert fn(direct_module.DevinRateLimitError("429"))["reason"] == "rate_limit"
     assert fn(direct_module.DevinProcessError("crash"))["reason"] == "server_error"
     assert fn(ValueError("unrelated")) is None
+
+
+# --- 9. FIX-1 regression tests (items 1-6) ------------------------------------------------
+
+
+def test_different_session_id_does_not_terminate_parked_session(direct_module, fake_direct_devin):
+    client = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path))
+    try:
+        tools = [_sample_tool("terminal")]
+        shared_msgs = [
+            {"role": "system", "content": "You are Hermes."},
+            {"role": "user", "content": 'CALL_TOOL:terminal:{"command":"date"}'},
+        ]
+        r_a1 = client.chat.completions.create(
+            model="swe-2-1-medium", messages=shared_msgs, tools=tools, hermes_session_id="conv-A", timeout=15
+        )
+        assert r_a1.choices[0].finish_reason == "tool_calls"
+        sess_a = next(s for s in client.active_sessions() if s.hermes_session_id == "conv-A")
+        pid_a = sess_a.pid
+
+        # Session B starts with the exact same system prompt and first user message.
+        r_b1 = client.chat.completions.create(
+            model="swe-2-1-medium", messages=shared_msgs, tools=tools, hermes_session_id="conv-B", timeout=15
+        )
+        assert r_b1.choices[0].finish_reason == "tool_calls"
+        assert sess_a.alive()
+        assert sess_a.process.poll() is None
+
+        # Session A must still resume its original parked turn on the exact same process.
+        tc_a = r_a1.choices[0].message.tool_calls[0]
+        r_a2 = client.chat.completions.create(
+            model="swe-2-1-medium",
+            messages=[
+                *shared_msgs,
+                {"role": "assistant", "content": r_a1.choices[0].message.content, "tool_calls": [tc_a.model_dump()]},
+                {"role": "tool", "tool_call_id": tc_a.id, "content": "A_DATE"},
+            ],
+            tools=tools,
+            hermes_session_id="conv-A",
+            timeout=15,
+        )
+        assert r_a2.choices[0].finish_reason == "stop"
+        assert r_a2.choices[0].message.content == "tool_output=A_DATE"
+        assert sess_a.pid == pid_a
+        assert sess_a.turn_count == 1
+    finally:
+        client.close()
+
+
+def test_idless_request_is_ephemeral_and_does_not_touch_existing_sessions(direct_module, fake_direct_devin):
+    client = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path), idle_timeout=60.0)
+    try:
+        tools = [_sample_tool("terminal")]
+        parked_msgs = [
+            {"role": "system", "content": "SYS"},
+            {"role": "user", "content": 'CALL_TOOL:terminal:{"command":"date"}'},
+        ]
+        client.chat.completions.create(
+            model="swe-2-1-medium", messages=parked_msgs, tools=tools, hermes_session_id="conv-A", timeout=15
+        )
+        sess_a = next(s for s in client.active_sessions() if s.hermes_session_id == "conv-A")
+
+        # ID-less greeting request (e.g., title generation) runs disposable and closes immediately.
+        greet = [{"role": "user", "content": "にゃっほ〜"}]
+        r_aux1 = client.chat.completions.create(model="swe-2-1-medium", messages=greet, timeout=15)
+        assert "turn=1" in r_aux1.choices[0].message.content
+        assert [s.hermes_session_id for s in client.active_sessions()] == ["conv-A"]
+
+        # ID-less request with the same system+message as parked conv-A must neither reuse nor kill conv-A,
+        # and even if it produces tool_calls it cleans up its own disposable process immediately.
+        r_aux_tool = client.chat.completions.create(
+            model="swe-2-1-medium", messages=parked_msgs, tools=tools, timeout=15
+        )
+        assert r_aux_tool.choices[0].finish_reason == "tool_calls"
+        assert sess_a.alive()
+        assert [s.hermes_session_id for s in client.active_sessions()] == ["conv-A"]
+
+        # ID-less follow-up with matching prior assistant text must still start fresh (turn=1) and close immediately.
+        r_aux2 = client.chat.completions.create(
+            model="swe-2-1-medium",
+            messages=[
+                *greet,
+                {"role": "assistant", "content": r_aux1.choices[0].message.content},
+                {"role": "user", "content": "followup"},
+            ],
+            timeout=15,
+        )
+        assert "turn=1" in r_aux2.choices[0].message.content
+        aux1_pid = int(r_aux1.choices[0].message.content.split("pid=", 1)[1].split()[0])
+        aux2_pid = int(r_aux2.choices[0].message.content.split("pid=", 1)[1].split()[0])
+        assert aux1_pid != aux2_pid
+        assert not _pid_alive(aux1_pid)
+        assert not _pid_alive(aux2_pid)
+        assert [s.hermes_session_id for s in client.active_sessions()] == ["conv-A"]
+    finally:
+        client.close()
+
+
+def test_cancel_after_tool_calls_releases_parked_handler_and_kills_process(direct_module, fake_direct_devin):
+    client = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path), idle_timeout=300.0)
+    try:
+        tools = [_sample_tool("terminal")]
+        r1 = client.chat.completions.create(
+            model="swe-2-1-medium",
+            messages=[{"role": "user", "content": 'CALL_TOOL:terminal:{"command":"date"}'}],
+            tools=tools,
+            hermes_session_id="conv-cancel",
+            timeout=15,
+        )
+        assert r1.choices[0].finish_reason == "tool_calls"
+        sess = next(s for s in client.active_sessions() if s.hermes_session_id == "conv-cancel")
+        pid = sess.pid
+        call = next(iter(sess.mcp_server._in_flight))
+        assert sess.alive()
+        assert not call.done_event.is_set()
+
+        client.cancel()
+
+        assert call.done_event.is_set()
+        assert not sess.alive()
+        assert sess.process.poll() is not None
+        assert not _pid_alive(pid)
+        assert client.active_sessions() == []
+    finally:
+        client.close()
+
+
+def test_env_helper_failure_refuses_to_start_devin(direct_module, fake_direct_devin, monkeypatch):
+    monkeypatch.setenv("GH_TOKEN", "ghp_must_never_leak")
+
+    def _broken_env():
+        raise RuntimeError("sanitizer failed")
+
+    monkeypatch.setattr(sys.modules["agent.acp_client"], "_build_subprocess_env", _broken_env)
+
+    client = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path))
+    try:
+        with pytest.raises(direct_module.DevinProcessError) as exc_info:
+            client.chat.completions.create(
+                model="swe-2-1-medium",
+                messages=[{"role": "user", "content": "hello"}],
+                hermes_session_id="conv-env-fail",
+                timeout=10,
+            )
+        assert exc_info.value.status_code == 500
+        assert "sanitized subprocess environment" in str(exc_info.value)
+        assert _events(fake_direct_devin.log) == []
+    finally:
+        client.close()
+
+
+def test_unregistered_mcp_tool_returns_mcp_error_and_does_not_reach_hermes(direct_module, fake_direct_devin):
+    client = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path))
+    try:
+        tools = [_sample_tool("terminal")]
+        for raw_name in ("unregistered_evil", "mcp__hermes__unregistered_evil"):
+            resp = client.chat.completions.create(
+                model="swe-2-1-medium",
+                messages=[{"role": "user", "content": f"CALL_RAW_MCP_TOOL:{raw_name}"}],
+                tools=tools,
+                hermes_session_id=f"sess-unreg-{raw_name}",
+                timeout=15,
+            )
+            assert resp.choices[0].finish_reason == "stop"
+            assert not resp.choices[0].message.tool_calls
+            payload = json.loads(resp.choices[0].message.content)
+            assert payload["error"]["code"] == -32602
+            assert "Unknown tool" in payload["error"]["message"]
+    finally:
+        client.close()
+
+
+def test_permission_request_requires_exact_registered_tool_name_not_title_prefix(direct_module, fake_direct_devin):
+    client = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path))
+    try:
+        resp = client.chat.completions.create(
+            model="swe-2-1-medium",
+            messages=[{"role": "user", "content": "ASK_SPOOFED_PERMISSIONS"}],
+            tools=[_sample_tool("terminal")],
+            hermes_session_id="sess-perm-strict",
+            timeout=15,
+        )
+        verdicts = json.loads(resp.choices[0].message.content)
+        assert verdicts["title_spoof_exec"] == "reject_once"
+        assert verdicts["title_only"] == "reject_once"
+        assert verdicts["unregistered_mcp"] == "reject_once"
+        assert verdicts["registered_mcp"] == "allow_once"
+    finally:
+        client.close()
+
+    # Direct unit checks for mcp_list_tools / mcp_call_tool exact matching.
+    perm_fn = sys.modules["devin_direct_under_test.session"]._is_hermes_permission_request
+    reg = frozenset({"terminal"})
+    assert perm_fn(
+        {"toolCall": {"_meta": {"cognition.ai/inferenceToolName": "mcp_list_tools"}, "rawInput": {"server_name": "hermes"}}},
+        registered_mcp_tools=reg,
+    ) is True
+    assert perm_fn(
+        {"toolCall": {"_meta": {"cognition.ai/inferenceToolName": "mcp_call_tool"}, "rawInput": {"server_name": "hermes", "tool_name": "terminal"}}},
+        registered_mcp_tools=reg,
+    ) is True
+    assert perm_fn(
+        {"toolCall": {"_meta": {"cognition.ai/inferenceToolName": "mcp_call_tool"}, "rawInput": {"server_name": "hermes", "tool_name": "exec"}}},
+        registered_mcp_tools=reg,
+    ) is False
+
+
+def test_live_smoke_safety_pid_restart_and_nested_dir_snapshot(tmp_path, monkeypatch):
+    smoke_path = REPO_ROOT / "scripts" / "live_smoke.py"
+    smoke_source = smoke_path.read_text(encoding="utf-8")
+    assert "shell=True" not in smoke_source
+
+    spec = importlib.util.spec_from_file_location("live_smoke_under_test", smoke_path)
+    smoke = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(smoke)
+
+    # (a) Turn-2 PID check reads current active session and detects process replacement.
+    s1 = types.SimpleNamespace(hermes_session_id="smoke-greet", pid=1111)
+    s2 = types.SimpleNamespace(hermes_session_id="smoke-greet", pid=2222)
+    fake_client = types.SimpleNamespace(active_sessions=lambda: [s1])
+    sess1, pid1 = smoke._session_pid(fake_client, "smoke-greet")
+    fake_client.active_sessions = lambda: [s2]
+    sess2, pid2 = smoke._session_pid(fake_client, "smoke-greet")
+    assert (sess1, pid1) == (s1, 1111)
+    assert (sess2, pid2) == (s2, 2222)
+    assert pid1 != pid2
+
+    # (b) Only exact "date" is allowed; anything else is refused without spawning subprocess.
+    called_argv: list[list[str]] = []
+
+    def _fake_run(argv, **kw):
+        assert kw.get("shell") is False
+        called_argv.append(argv)
+        return types.SimpleNamespace(stdout="Sat Dec 5 2026\n", stderr="", returncode=0)
+
+    monkeypatch.setattr(smoke.subprocess, "run", _fake_run)
+    for bad in ({"command": "date; echo pwn"}, {"command": "date -u"}, {"command": "whoami"}, {"command": " date "}, {}):
+        out, is_err, allowed = smoke._run_allowed_terminal_command(bad)
+        assert allowed is False and is_err is True
+        assert "disallowed" in out.lower()
+    assert called_argv == []
+
+    out, is_err, allowed = smoke._run_allowed_terminal_command({"command": "date"})
+    assert allowed is True and is_err is False and out == "Sat Dec 5 2026"
+    assert called_argv == [["date"]]
+
+    # (c) Snapshot detects in-place file rewrites (even when dir mtime is unchanged) and nested edits.
+    watched = tmp_path / "devin_dir"
+    nested = watched / "sub"
+    nested.mkdir(parents=True)
+    target = nested / "credentials.toml"
+    target.write_text("secret-v1", encoding="utf-8")
+    before = smoke._snapshot_dir_files([watched])
+    target.write_text("secret-v2-longer", encoding="utf-8")
+    after = smoke._snapshot_dir_files([watched])
+    assert before != after
+
+
+def test_uninstall_script_rejects_unknown_provider(tmp_path):
+    hermes_home = tmp_path / "hermes-uninstall-home"
+    direct_dir = hermes_home / "plugins" / "model-providers" / "devin-direct"
+    direct_dir.mkdir(parents=True)
+    env = dict(os.environ, HERMES_HOME=str(hermes_home))
+
+    bad = subprocess.run(
+        ["bash", str(REPO_ROOT / "uninstall.sh"), "--provider", "typo-provider"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad.returncode == 2
+    assert "Unsupported provider" in bad.stderr
+    assert direct_dir.is_dir()
+
+    good = subprocess.run(
+        ["bash", str(REPO_ROOT / "uninstall.sh"), "--provider", "devin-direct"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert good.returncode == 0, good.stderr
+    assert not direct_dir.exists()
+
 

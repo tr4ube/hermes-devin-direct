@@ -1,0 +1,9 @@
+idless requests: same_first_reply True active_after_a 0 active_after_follow 0 A pid None B pid None followup ['hello', 'streamed']
+B first call: A terminated False A alive True
+cancel after tool_calls: A alive False A handler waiting False B alive False B handler waiting False
+parked idle: exited True handler released True
+denied original process alive True
+steer original process alive False
+model original process alive False
+normal child env has dummy GH_TOKEN: False
+env helper failure raised: DevinProcessError 500 Refusing to start Devin CLI: failed to build sanitized subprocess environment via agent.acp_client._build_subprocess_env (RuntimeError: boom).

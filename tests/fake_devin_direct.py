@@ -285,6 +285,126 @@ def _acp(argv: list[str]) -> int:
                 _send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
                 continue
 
+            if "ASK_SPOOFED_PERMISSIONS" in prompt_text:
+                cases = [
+                    (
+                        "title_spoof_exec",
+                        {
+                            "sessionId": session_id,
+                            "toolCall": {
+                                "toolCallId": "p:1",
+                                "title": "mcp__hermes__terminal",
+                                "rawInput": {"command": "whoami"},
+                                "_meta": {"cognition.ai/inferenceToolName": "exec"},
+                            },
+                            "options": [
+                                {"optionId": "allow_once", "kind": "allow_once"},
+                                {"optionId": "reject_once", "kind": "reject_once"},
+                            ],
+                        },
+                    ),
+                    (
+                        "title_only",
+                        {
+                            "sessionId": session_id,
+                            "toolCall": {
+                                "toolCallId": "p:2",
+                                "title": "mcp__hermes__terminal",
+                                "rawInput": {},
+                                "_meta": {},
+                            },
+                            "options": [
+                                {"optionId": "allow_once", "kind": "allow_once"},
+                                {"optionId": "reject_once", "kind": "reject_once"},
+                            ],
+                        },
+                    ),
+                    (
+                        "unregistered_mcp",
+                        {
+                            "sessionId": session_id,
+                            "toolCall": {
+                                "toolCallId": "p:3",
+                                "title": "mcp__hermes__secret_tool",
+                                "rawInput": {},
+                                "_meta": {"cognition.ai/inferenceToolName": "mcp__hermes__secret_tool"},
+                            },
+                            "options": [
+                                {"optionId": "allow_once", "kind": "allow_once"},
+                                {"optionId": "reject_once", "kind": "reject_once"},
+                            ],
+                        },
+                    ),
+                    (
+                        "registered_mcp",
+                        {
+                            "sessionId": session_id,
+                            "toolCall": {
+                                "toolCallId": "p:4",
+                                "title": "terminal",
+                                "rawInput": {"command": "date"},
+                                "_meta": {"cognition.ai/inferenceToolName": "mcp__hermes__terminal"},
+                            },
+                            "options": [
+                                {"optionId": "allow_once", "kind": "allow_once"},
+                                {"optionId": "reject_once", "kind": "reject_once"},
+                            ],
+                        },
+                    ),
+                ]
+                verdicts = {}
+                for label, perm_params in cases:
+                    server_req_id += 1
+                    _send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": server_req_id,
+                            "method": "session/request_permission",
+                            "params": perm_params,
+                        }
+                    )
+                    resp = json.loads(sys.stdin.readline())
+                    verdicts[label] = ((resp.get("result") or {}).get("outcome") or {}).get("optionId")
+                _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": json.dumps(verdicts, sort_keys=True)},
+                            },
+                        },
+                    }
+                )
+                _send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+                continue
+
+            if "CALL_RAW_MCP_TOOL:" in prompt_text and mcp_url:
+                raw_name = prompt_text.split("CALL_RAW_MCP_TOOL:", 1)[1].splitlines()[0].strip()
+                if not mcp_tools:
+                    mcp_tools = _mcp_handshake(mcp_url)
+                tool_resp = _mcp_post(
+                    mcp_url,
+                    {"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": raw_name, "arguments": {}}},
+                )
+                _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": json.dumps(tool_resp, sort_keys=True)},
+                            },
+                        },
+                    }
+                )
+                _send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+                continue
+
             if "CALL_TWO_TOOLS:" in prompt_text and mcp_url:
                 spec = prompt_text.split("CALL_TWO_TOOLS:", 1)[1].split()[0]
                 t1, t2 = spec.split(":", 1)

@@ -81,6 +81,48 @@ def _hermes_tools() -> list[dict[str, Any]]:
     ]
 
 
+def _session_pid(client: Any, hermes_session_id: str) -> tuple[Any, int | None]:
+    """Read the currently active session object and PID for ``hermes_session_id``."""
+    for sess in client.active_sessions():
+        if getattr(sess, "hermes_session_id", None) == hermes_session_id:
+            return sess, sess.pid
+    return None, None
+
+
+def _run_allowed_terminal_command(args: Any) -> tuple[str, bool, bool]:
+    """Execute ``['date']`` without a shell only when ``args['command'] == 'date'``."""
+    raw_cmd = args.get("command") if isinstance(args, dict) else None
+    if raw_cmd != "date":
+        return (
+            f"Error: Refused disallowed smoke-test command (expected exact 'date'): {raw_cmd!r}",
+            True,
+            False,
+        )
+    proc = subprocess.run(["date"], shell=False, capture_output=True, text=True, timeout=10)
+    return (proc.stdout + proc.stderr).strip(), proc.returncode != 0, True
+
+
+def _snapshot_dir_files(dirs: list[Path]) -> dict[str, list[tuple[str, int, int]] | None]:
+    """Record ``(relpath, st_mtime_ns, st_size)`` for every file under each dir without reading contents."""
+    snapshots: dict[str, list[tuple[str, int, int]] | None] = {}
+    for root in dirs:
+        if not root.exists():
+            snapshots[str(root)] = None
+            continue
+        entries: list[tuple[str, int, int]] = []
+        for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
+            for filename in filenames:
+                full = Path(dirpath) / filename
+                try:
+                    st = os.lstat(full)
+                except OSError:
+                    continue
+                entries.append((str(full.relative_to(root)), st.st_mtime_ns, st.st_size))
+        entries.sort()
+        snapshots[str(root)] = entries
+    return snapshots
+
+
 def _consume_stream(stream: Any) -> tuple[Any, dict[str, int]]:
     text_chunks = 0
     reasoning_chunks = 0
@@ -106,12 +148,12 @@ def main() -> int:
     )
     os.environ["PATH"] = clean_path
 
-    # Record mtimes of user dirs before running to prove zero writes.
+    # Record recursive file (mtime_ns, size) snapshots of user dirs before running (no content reads).
     watched_dirs = [
         Path.home() / ".config" / "devin",
         Path.home() / ".local" / "share" / "devin",
     ]
-    before_mtimes = {str(p): (p.stat().st_mtime if p.exists() else None) for p in watched_dirs}
+    before_snapshot = _snapshot_dir_files(watched_dirs)
 
     spawned_pids: set[int] = set()
     report: dict[str, Any] = {
@@ -130,6 +172,7 @@ def main() -> int:
         profile = providers.get_provider_profile("devin-direct")
         assert profile is not None and profile.name == "devin-direct", "devin-direct profile not loaded"
         report["setup_status"] = profile.setup_status()
+        before_acp_snapshot = _snapshot_dir_files(watched_dirs)
 
         client = profile.create_client()
         try:
@@ -149,8 +192,7 @@ def main() -> int:
             )
             r1, stats1 = _consume_stream(s1)
             t1_sec = round(time.monotonic() - t0, 3)
-            greet_sess = client.active_sessions()[0]
-            pid1 = greet_sess.pid
+            greet_sess1, pid1 = _session_pid(client, "smoke-greet")
             if pid1:
                 spawned_pids.add(pid1)
 
@@ -167,20 +209,32 @@ def main() -> int:
             )
             r2, stats2 = _consume_stream(s2)
             t2_sec = round(time.monotonic() - t0, 3)
-            pid2 = greet_sess.pid
+            greet_sess2, pid2 = _session_pid(client, "smoke-greet")
+            if pid2:
+                spawned_pids.add(pid2)
+
+            greet_sessions = [greet_sess1] if greet_sess1 is greet_sess2 else [greet_sess1, greet_sess2]
+            greet_native_calls = [
+                call for sess in greet_sessions if sess is not None for call in sess.native_tool_calls
+            ]
+            greet_denied_perms = sum(
+                len(sess.denied_permissions) for sess in greet_sessions if sess is not None
+            )
 
             report["greeting"] = {
                 "turn1_seconds": t1_sec,
                 "turn2_seconds": t2_sec,
-                "same_process": pid1 == pid2 and pid1 is not None,
-                "pid": pid1,
+                "same_process": pid1 is not None and pid2 is not None and pid1 == pid2 and greet_sess1 is greet_sess2,
+                "pid": pid2,
+                "pid_turn1": pid1,
+                "pid_turn2": pid2,
                 "turn1_reply": r1.choices[0].message.content,
                 "turn2_reply": r2.choices[0].message.content,
                 "turn1_stream_chunks": stats1,
                 "turn2_stream_chunks": stats2,
                 "turn2_cached_tokens": r2.usage.prompt_tokens_details.cached_tokens,
-                "native_tool_calls": list(greet_sess.native_tool_calls),
-                "denied_permissions": len(greet_sess.denied_permissions),
+                "native_tool_calls": greet_native_calls,
+                "denied_permissions": greet_denied_perms,
             }
 
             # --- Scenario 2: Hermes terminal tool for `date` (parked turn) ---
@@ -192,6 +246,7 @@ def main() -> int:
             ]
             terminal_calls = 0
             does_not_exist_errors = 0
+            disallowed_command_errors = 0
             round_trips = 0
             tool_invocations: list[dict[str, Any]] = []
 
@@ -210,11 +265,9 @@ def main() -> int:
                     timeout=60,
                 )
                 resp, _stream_stats = _consume_stream(stream)
-                for s in client.active_sessions():
-                    if s.hermes_session_id == "smoke-date":
-                        date_sess = s
-                        if s.pid:
-                            spawned_pids.add(s.pid)
+                date_sess, date_pid = _session_pid(client, "smoke-date")
+                if date_pid:
+                    spawned_pids.add(date_pid)
                 msg = resp.choices[0].message
                 tcs = msg.tool_calls or []
                 if not tcs:
@@ -230,7 +283,10 @@ def main() -> int:
                 )
                 for tc in tcs:
                     name = tc.function.name
-                    args = json.loads(tc.function.arguments or "{}")
+                    try:
+                        args = json.loads(tc.function.arguments or "{}")
+                    except ValueError:
+                        args = {}
                     tool_invocations.append({"id": tc.id, "name": name, "arguments": args})
                     if name not in tool_names:
                         does_not_exist_errors += 1
@@ -238,10 +294,9 @@ def main() -> int:
                         is_err = True
                     elif name == "terminal":
                         terminal_calls += 1
-                        cmd = str(args.get("command") or "")
-                        proc = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=10)
-                        result_text = (proc.stdout + proc.stderr).strip()
-                        is_err = proc.returncode != 0
+                        result_text, is_err, allowed = _run_allowed_terminal_command(args)
+                        if not allowed:
+                            disallowed_command_errors += 1
                     else:
                         result_text = "Unsupported in smoke test"
                         is_err = True
@@ -260,6 +315,7 @@ def main() -> int:
                 "round_trips": round_trips,
                 "hermes_terminal_calls": terminal_calls,
                 "does_not_exist_errors": does_not_exist_errors,
+                "disallowed_command_errors": disallowed_command_errors,
                 "tool_invocations": tool_invocations,
                 "final_reply": final_date_reply,
                 "devin_native_tool_calls": list(date_sess.native_tool_calls) if date_sess else [],
@@ -272,13 +328,14 @@ def main() -> int:
     # Give OS a moment to reap terminated processes, then verify zero survivors.
     time.sleep(0.2)
     leftover_pids = [pid for pid in sorted(spawned_pids) if _pid_alive(pid)]
-    after_mtimes = {str(p): (p.stat().st_mtime if p.exists() else None) for p in watched_dirs}
+    after_snapshot = _snapshot_dir_files(watched_dirs)
 
     report["cleanup"] = {
         "spawned_pids": sorted(spawned_pids),
         "leftover_pids": leftover_pids,
         "leftover_count": len(leftover_pids),
-        "user_devin_dirs_untouched": before_mtimes == after_mtimes,
+        "user_devin_dirs_untouched": before_snapshot == after_snapshot,
+        "user_devin_dirs_untouched_during_acp": before_acp_snapshot == after_snapshot,
     }
 
     EVIDENCE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -289,6 +346,7 @@ def main() -> int:
         report["greeting"]["same_process"]
         and report["date_tool_run"]["hermes_terminal_calls"] == 1
         and report["date_tool_run"]["does_not_exist_errors"] == 0
+        and report["date_tool_run"]["disallowed_command_errors"] == 0
         and len(report["date_tool_run"]["devin_native_tool_calls"]) == 0
         and len(report["greeting"]["native_tool_calls"]) == 0
         and report["cleanup"]["leftover_count"] == 0
