@@ -215,6 +215,35 @@ def _strip_safe_nullable_unions(
     return out
 
 
+def _schema_contains_ref(node: Any) -> bool:
+    """Return True if a JSON Schema tree contains any ``$ref`` or ``$dynamicRef`` keyword."""
+    if not isinstance(node, dict):
+        return False
+    if "$ref" in node or "$dynamicRef" in node:
+        return True
+    for key, value in node.items():
+        if key in _SCHEMA_MAP_KEYS:
+            if isinstance(value, dict) and any(_schema_contains_ref(v) for v in value.values()):
+                return True
+        elif key == "dependencies":
+            if isinstance(value, dict) and any(
+                isinstance(v, dict) and _schema_contains_ref(v) for v in value.values()
+            ):
+                return True
+        elif key == "items":
+            if isinstance(value, dict) and _schema_contains_ref(value):
+                return True
+            if isinstance(value, list) and any(_schema_contains_ref(it) for it in value):
+                return True
+        elif key in _SCHEMA_LIST_KEYS:
+            if isinstance(value, list) and any(_schema_contains_ref(it) for it in value):
+                return True
+        elif key in _SUBSCHEMA_KEYS:
+            if isinstance(value, dict) and _schema_contains_ref(value):
+                return True
+    return False
+
+
 def normalize_input_schema(schema: Any) -> dict[str, Any]:
     """Produce an object-root JSON Schema for Devin's MCP client while preserving constraints."""
     if schema is False:
@@ -223,7 +252,10 @@ def normalize_input_schema(schema: Any) -> dict[str, Any]:
         return {"type": "object", "properties": {}, "additionalProperties": True}
     if not isinstance(schema, dict):
         return {"type": "object", "properties": {}}
-    normalized = _strip_safe_nullable_unions(schema, is_root=True)
+    if _schema_contains_ref(schema):
+        normalized = copy.deepcopy(schema)
+    else:
+        normalized = _strip_safe_nullable_unions(schema, is_root=True)
     normalized.setdefault("type", "object")
     if normalized.get("type") == "object" and not isinstance(normalized.get("properties"), dict):
         normalized = {**normalized, "properties": {}}
@@ -530,6 +562,24 @@ def _build_bounded_error_payload(
     }
 
 
+_NEXT_CURSOR_FIXED_OVERHEAD = len(_encode_json_bytes({"tools": [], "nextCursor": ""})) - len(
+    _encode_json_bytes({"tools": []})
+)
+
+
+def _compute_max_single_tool_overhead(item_sizes: list[int]) -> tuple[int, int]:
+    """Return ``(max_overhead_bytes, tool_index)`` above the empty ``tools/list`` envelope."""
+    total = len(item_sizes)
+    max_overhead = -1
+    max_idx = 0
+    for idx, size in enumerate(item_sizes):
+        overhead = size + (_NEXT_CURSOR_FIXED_OVERHEAD + len(str(idx + 1)) if idx + 1 < total else 0)
+        if overhead > max_overhead:
+            max_overhead = overhead
+            max_idx = idx
+    return max_overhead, max_idx
+
+
 def _pack_tools_list_page(
     manifest: list[dict[str, Any]],
     *,
@@ -539,6 +589,7 @@ def _pack_tools_list_page(
     min_entries: list[dict[str, Any]] | None = None,
     min_item_sizes: list[int] | None = None,
     min_suffix_sizes: list[int] | None = None,
+    max_single_tool_overhead: tuple[int, int] | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Pack one ``tools/list`` page starting at absolute ``start_offset`` for ``request_id``.
 
@@ -581,33 +632,32 @@ def _pack_tools_list_page(
         for i in range(total - 1, -1, -1):
             suffix_sizes[i] = suffix_sizes[i + 1] + item_sizes[i]
 
-    # Reject unrepresentable catalogs upfront before serving any partial page: every tool must
-    # fit individually under this request_id (with nextCursor headroom for non-final tools).
+    # O(1) upfront check: reject unrepresentable catalogs before serving any partial page.
+    max_overhead, max_idx = (
+        max_single_tool_overhead
+        if max_single_tool_overhead is not None
+        else _compute_max_single_tool_overhead(item_sizes)
+    )
+    if empty_no_cursor + max_overhead > max_total_bytes:
+        raise ToolManifestBudgetError(
+            f"Tool {entries[max_idx]['name']!r} requires {empty_no_cursor + max_overhead} bytes "
+            f"(exceeds max_total_bytes={max_total_bytes})"
+        )
+
+    remaining_count = total - start_offset
+    remaining_bytes = empty_no_cursor + suffix_sizes[start_offset] + (remaining_count - 1)
+    if remaining_bytes <= max_total_bytes:
+        return entries[start_offset:], None
+
     cursor_base_cache: dict[int, int] = {}
 
     def _base_for_cursor_digits(digits: int) -> int:
         cached = cursor_base_cache.get(digits)
         if cached is not None:
             return cached
-        val = _tools_list_response_bytes([], next_cursor="0" * digits, request_id=request_id)
+        val = empty_no_cursor + _NEXT_CURSOR_FIXED_OVERHEAD + digits
         cursor_base_cache[digits] = val
         return val
-
-    for idx_check, entry_size in enumerate(item_sizes):
-        if idx_check + 1 < total:
-            min_needed = _base_for_cursor_digits(len(str(idx_check + 1))) + entry_size
-        else:
-            min_needed = empty_no_cursor + entry_size
-        if min_needed > max_total_bytes:
-            raise ToolManifestBudgetError(
-                f"Tool {entries[idx_check]['name']!r} requires {min_needed} bytes "
-                f"(exceeds max_total_bytes={max_total_bytes})"
-            )
-
-    remaining_count = total - start_offset
-    remaining_bytes = empty_no_cursor + suffix_sizes[start_offset] + (remaining_count - 1)
-    if remaining_bytes <= max_total_bytes:
-        return entries[start_offset:], None
 
     # Pack as many consecutive entries starting at start_offset as fit together with the exact
     # nextCursor string (which is the next absolute offset ``end_idx``).
@@ -678,6 +728,7 @@ def paginate_tool_manifest(
     min_suffix_sizes = [0] * (total + 1)
     for i in range(total - 1, -1, -1):
         min_suffix_sizes[i] = min_suffix_sizes[i + 1] + min_item_sizes[i]
+    max_single_overhead = _compute_max_single_tool_overhead(min_item_sizes)
 
     pages: list[list[dict[str, Any]]] = [first_page]
     offset = int(next_cursor)
@@ -690,6 +741,7 @@ def paginate_tool_manifest(
             min_entries=min_entries,
             min_item_sizes=min_item_sizes,
             min_suffix_sizes=min_suffix_sizes,
+            max_single_tool_overhead=max_single_overhead,
         )
         pages.append(page)
         if next_cursor is None:
@@ -901,6 +953,7 @@ class HermesMCPServer:
         self._min_compact_suffix_sizes = [0] * (total + 1)
         for i in range(total - 1, -1, -1):
             self._min_compact_suffix_sizes[i] = self._min_compact_suffix_sizes[i + 1] + self._min_compact_item_sizes[i]
+        self._max_single_tool_overhead = _compute_max_single_tool_overhead(self._min_compact_item_sizes)
         try:
             self.compact_pages = paginate_tool_manifest(
                 self.manifest, max_total_bytes=max_tools_list_bytes
@@ -948,6 +1001,7 @@ class HermesMCPServer:
             min_entries=self._min_compact_entries,
             min_item_sizes=self._min_compact_item_sizes,
             min_suffix_sizes=self._min_compact_suffix_sizes,
+            max_single_tool_overhead=self._max_single_tool_overhead,
         )
 
     def _start_server(self) -> _ThreadingHTTPServer:

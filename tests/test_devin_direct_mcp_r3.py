@@ -847,3 +847,52 @@ def test_rejects_max_tools_list_bytes_below_minimum_error_envelope(mcp_mod):
     for code in (-32000, -32602):
         err = mcp_mod._build_bounded_error_payload("r" * 200, code=code, message="Longer error message", max_bytes=min_cap)
         assert len(mcp_mod._encode_json_bytes(err)) <= min_cap
+
+
+def test_local_ref_to_nullable_property_preserves_full_contract(mcp_mod):
+    """Astra r6 Medium: local ``$ref`` targeting another property must never narrow its contract."""
+    raw_schema = {
+        "type": "object",
+        "properties": {
+            "source": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "target": {"not": {"$ref": "#/properties/source"}},
+        },
+    }
+    manifest, _h2m, m2h, _sig = mcp_mod.build_tool_manifest(
+        [_make_tool("ref_logic_tool", parameters=raw_schema)]
+    )
+    pages = mcp_mod.paginate_tool_manifest(manifest)
+    assert len(pages) == 1
+    assert pages[0][0]["inputSchema"] == raw_schema
+
+    srv = mcp_mod.HermesMCPServer(manifest, m2h, on_tool_call=lambda _c: None)
+    try:
+        st, _raw, parsed = _post_raw(
+            srv.url, {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+        )
+        assert st == 200
+        assert parsed["result"]["tools"][0]["inputSchema"] == raw_schema
+    finally:
+        srv.close()
+
+
+def test_paginate_tool_manifest_scales_linearly_for_large_single_tool_per_page_catalog(mcp_mod):
+    """Astra r6 Low: precomputed single-tool overhead keeps 1-tool-per-page pagination O(n)."""
+    tools = [
+        _make_tool(
+            f"t_{i:04d}",
+            description="",
+            parameters={"type": "object", "properties": {"a": {"type": "string"}}},
+        )
+        for i in range(1000)
+    ]
+    manifest, _h2m, _m2h, _sig = mcp_mod.build_tool_manifest(tools)
+    # Pick a tight cap where exactly 1 tool fits per page.
+    one_tool_size = mcp_mod._tools_list_response_bytes(
+        mcp_mod._build_compact_entries([manifest[-1]], max_desc=0, include_catalog=False),
+        next_cursor="1000",
+    )
+    tight_cap = one_tool_size + 10
+    pages = mcp_mod.paginate_tool_manifest(manifest, max_total_bytes=tight_cap)
+    assert len(pages) == 1000
+    assert [p[0]["name"] for p in pages] == [f"t_{i:04d}" for i in range(1000)]
