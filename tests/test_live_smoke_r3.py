@@ -159,6 +159,8 @@ def test_run_hermes_tool_scenario_blocks_bridge_tools_without_model_tools_dispat
 
 def test_build_realistic_hermes_context_scopes_context_discovery_to_work_dir(tmp_path, monkeypatch):
     """High #4: context files and cwd from the launching repo must never leak into sys_prompt."""
+    pytest.importorskip("agent.runtime_cwd")
+    pytest.importorskip("hermes_cli.config")
     smoke = _load_smoke_module("live_smoke_r3_high4")
 
     hermes_home = tmp_path / "hermes_home"
@@ -215,6 +217,8 @@ def test_build_realistic_hermes_context_scopes_context_discovery_to_work_dir(tmp
 
 def test_build_realistic_hermes_context_large_catalog_uses_real_tool_search_and_cleans_up(tmp_path, monkeypatch):
     """Medium #6: --catalog large registers synthetic MCP tools via Hermes's real path, defers them, and cleans up."""
+    pytest.importorskip("agent.runtime_cwd")
+    pytest.importorskip("hermes_cli.config")
     smoke = _load_smoke_module("live_smoke_r3_med6")
 
     hermes_home = tmp_path / "hermes_home"
@@ -573,7 +577,7 @@ def test_validate_stats_telemetry_never_republishes_unvalidated_rows_or_secret_k
     assert res_leak["no_body_text_leaked"] is False
     assert res_leak["sample_first_record"] is None
 
-    # 5. Clean valid row with no leak includes sample_first_record.
+    # 5. Clean valid row with matching count and 0600 mode includes sample_first_record.
     res_clean = smoke._validate_stats_telemetry(
         leak_valid_schema_path,
         expected_create_count=1,
@@ -582,7 +586,32 @@ def test_validate_stats_telemetry_never_republishes_unvalidated_rows_or_secret_k
     )
     assert res_clean["all_rows_valid"] is True
     assert res_clean["no_body_text_leaked"] is True
+    assert res_clean["record_count_matches"] is True
+    assert res_clean["mode_is_0600"] is True
     assert res_clean["sample_first_record"] == valid_row
+
+    # 6. Count mismatch suppresses sample_first_record even when row schema is valid.
+    res_count_mismatch = smoke._validate_stats_telemetry(
+        leak_valid_schema_path,
+        expected_create_count=2,
+        expected_tool_names=tools,
+        forbidden_substrings=forbidden,
+    )
+    assert res_count_mismatch["all_rows_valid"] is True
+    assert res_count_mismatch["record_count_matches"] is False
+    assert res_count_mismatch["sample_first_record"] is None
+
+    # 7. Loose file permissions (0644) suppress sample_first_record even when row schema & count match.
+    os.chmod(leak_valid_schema_path, 0o644)
+    res_bad_mode = smoke._validate_stats_telemetry(
+        leak_valid_schema_path,
+        expected_create_count=1,
+        expected_tool_names=tools,
+        forbidden_substrings=forbidden,
+    )
+    assert res_bad_mode["all_rows_valid"] is True
+    assert res_bad_mode["mode_is_0600"] is False
+    assert res_bad_mode["sample_first_record"] is None
 
 
 def test_watched_user_devin_dirs_covers_xdg_and_macos_and_deduplicates(tmp_path, monkeypatch):

@@ -852,17 +852,22 @@ def _validate_stats_telemetry(
     record_count_matches = expected_create_count > 0 and record_count == expected_create_count
     all_rows_valid = record_count > 0 and len(invalid_reasons) == 0
 
+    mode_is_0600 = mode_bits == 0o600
     return {
         "exists": True,
         "record_count": record_count,
         "expected_record_count": expected_create_count,
         "record_count_matches": record_count_matches,
         "file_mode_octal": oct(mode_bits),
-        "mode_is_0600": mode_bits == 0o600,
+        "mode_is_0600": mode_is_0600,
         "all_rows_valid": all_rows_valid,
         "invalid_row_reasons": invalid_reasons,
         "no_body_text_leaked": no_body_text_leaked,
-        "sample_first_record": parsed_rows[0] if (all_rows_valid and no_body_text_leaked and parsed_rows) else None,
+        "sample_first_record": (
+            parsed_rows[0]
+            if (all_rows_valid and no_body_text_leaked and record_count_matches and mode_is_0600 and parsed_rows)
+            else None
+        ),
     }
 
 

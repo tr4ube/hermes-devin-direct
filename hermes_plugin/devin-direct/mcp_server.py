@@ -59,6 +59,43 @@ def _encode_json_bytes(payload: Any) -> bytes:
 
 
 _DEFAULT_TOOLS_LIST_ID_BYTES = len(_encode_json_bytes(_TOOLS_LIST_ID_PLACEHOLDER))
+_BUDGET_EXCEEDED_SHORT_MESSAGE = "Budget exceeded"
+MIN_MCP_TOOLS_LIST_MAX_BYTES = len(
+    _encode_json_bytes(
+        {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32602, "message": _BUDGET_EXCEEDED_SHORT_MESSAGE},
+        }
+    )
+)
+_LOGICAL_CONSTRAINT_KEYS: frozenset[str] = frozenset(
+    {
+        "not",
+        "if",
+        "then",
+        "else",
+        "anyOf",
+        "oneOf",
+        "allOf",
+        "dependentSchemas",
+        "dependencies",
+        "contains",
+        "propertyNames",
+        "unevaluatedProperties",
+        "unevaluatedItems",
+        "$defs",
+        "definitions",
+    }
+)
+
+
+def _validate_max_tools_list_bytes(max_bytes: int) -> int:
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < MIN_MCP_TOOLS_LIST_MAX_BYTES:
+        raise ValueError(
+            f"max_total_bytes must be an int >= {MIN_MCP_TOOLS_LIST_MAX_BYTES} (got {max_bytes!r})"
+        )
+    return max_bytes
 
 
 def _is_pure_null_branch(branch: Any) -> bool:
@@ -69,23 +106,34 @@ def _is_pure_null_branch(branch: Any) -> bool:
     )
 
 
-def _strip_safe_nullable_unions(node: Any, *, is_root: bool = True) -> Any:
-    """Collapse pure nested ``anyOf``/``oneOf`` nullable unions without dropping constraints.
+def _strip_safe_nullable_unions(
+    node: Any,
+    *,
+    is_root: bool = True,
+    in_logical_constraint: bool = False,
+) -> Any:
+    """Collapse pure nested ``anyOf``/``oneOf`` nullable unions only in positive data positions.
 
-    Only collapses non-root union nodes that contain at least one pure ``{"type": "null"}``
-    branch, exactly one non-null dict branch, and no sibling validation keywords beyond prose/
-    default metadata. Never touches root combinators, boolean branches, sibling constraints, or
-    literal data keywords (``const``, ``default``, ``enum``, ``examples``).
+    Only collapses non-root union nodes outside logical/negated/definition constraints
+    (``not``, ``if``/``then``/``else``, ``anyOf``/``oneOf``/``allOf``, ``dependentSchemas``,
+    ``dependencies``, ``contains``, ``propertyNames``, ``$defs``/``definitions``, etc.) that
+    contain at least one pure ``{"type": "null"}`` branch, exactly one non-null dict branch, and
+    no sibling validation keywords beyond prose/default metadata.
     """
     if not isinstance(node, dict):
         return copy.deepcopy(node)
 
     out: dict[str, Any] = {}
     for key, value in node.items():
+        child_logical = in_logical_constraint or (key in _LOGICAL_CONSTRAINT_KEYS)
         if key in _SCHEMA_MAP_KEYS:
             if isinstance(value, dict):
                 out[key] = {
-                    str(sub_key): _strip_safe_nullable_unions(sub_val, is_root=False)
+                    str(sub_key): _strip_safe_nullable_unions(
+                        sub_val,
+                        is_root=False,
+                        in_logical_constraint=child_logical,
+                    )
                     for sub_key, sub_val in value.items()
                 }
             else:
@@ -94,7 +142,11 @@ def _strip_safe_nullable_unions(node: Any, *, is_root: bool = True) -> Any:
             if isinstance(value, dict):
                 out[key] = {
                     str(sub_key): (
-                        _strip_safe_nullable_unions(sub_val, is_root=False)
+                        _strip_safe_nullable_unions(
+                            sub_val,
+                            is_root=False,
+                            in_logical_constraint=True,
+                        )
                         if isinstance(sub_val, dict)
                         else copy.deepcopy(sub_val)
                     )
@@ -104,25 +156,47 @@ def _strip_safe_nullable_unions(node: Any, *, is_root: bool = True) -> Any:
                 out[key] = copy.deepcopy(value)
         elif key == "items":
             if isinstance(value, dict):
-                out[key] = _strip_safe_nullable_unions(value, is_root=False)
+                out[key] = _strip_safe_nullable_unions(
+                    value,
+                    is_root=False,
+                    in_logical_constraint=child_logical,
+                )
             elif isinstance(value, list):
-                out[key] = [_strip_safe_nullable_unions(item, is_root=False) for item in value]
+                out[key] = [
+                    _strip_safe_nullable_unions(
+                        item,
+                        is_root=False,
+                        in_logical_constraint=child_logical,
+                    )
+                    for item in value
+                ]
             else:
                 out[key] = copy.deepcopy(value)
         elif key in _SCHEMA_LIST_KEYS:
             if isinstance(value, list):
-                out[key] = [_strip_safe_nullable_unions(item, is_root=False) for item in value]
+                out[key] = [
+                    _strip_safe_nullable_unions(
+                        item,
+                        is_root=False,
+                        in_logical_constraint=child_logical,
+                    )
+                    for item in value
+                ]
             else:
                 out[key] = copy.deepcopy(value)
         elif key in _SUBSCHEMA_KEYS:
             if isinstance(value, dict):
-                out[key] = _strip_safe_nullable_unions(value, is_root=False)
+                out[key] = _strip_safe_nullable_unions(
+                    value,
+                    is_root=False,
+                    in_logical_constraint=child_logical,
+                )
             else:
                 out[key] = copy.deepcopy(value)
         else:
             out[key] = copy.deepcopy(value)
 
-    if not is_root:
+    if not is_root and not in_logical_constraint:
         for union_key in _NULLABLE_UNION_KEYS:
             variants = out.get(union_key)
             if not isinstance(variants, list):
@@ -408,22 +482,23 @@ def _build_compact_entries(
     ]
 
 
-def _parse_tools_list_cursor(cursor: Any, page_count: int) -> int | None:
-    if page_count <= 0:
+def _parse_tools_list_cursor(cursor: Any, total_items: int) -> int | None:
+    """Parse an absolute 0-based manifest offset cursor for ``tools/list``."""
+    if total_items <= 0:
         return None
     if not isinstance(cursor, str) or not cursor:
         return None
-    max_len = len(str(page_count - 1))
+    max_len = len(str(total_items - 1))
     if len(cursor) > max_len:
         return None
     if len(cursor) > 1 and cursor[0] == "0":
         return None
     if not (cursor.isascii() and cursor.isdigit()):
         return None
-    idx = int(cursor)
-    if idx < 0 or idx >= page_count:
+    offset = int(cursor)
+    if offset < 0 or offset >= total_items:
         return None
-    return idx
+    return offset
 
 
 def _build_bounded_error_payload(
@@ -433,6 +508,7 @@ def _build_bounded_error_payload(
     message: str,
     max_bytes: int,
 ) -> dict[str, Any]:
+    _validate_max_tools_list_bytes(max_bytes)
     payload: dict[str, Any] = {
         "jsonrpc": "2.0",
         "id": req_id,
@@ -450,8 +526,117 @@ def _build_bounded_error_payload(
     return {
         "jsonrpc": "2.0",
         "id": None,
-        "error": {"code": code, "message": "Budget exceeded"},
+        "error": {"code": code, "message": _BUDGET_EXCEEDED_SHORT_MESSAGE},
     }
+
+
+def _pack_tools_list_page(
+    manifest: list[dict[str, Any]],
+    *,
+    start_offset: int = 0,
+    max_total_bytes: int = DEFAULT_MCP_TOOLS_LIST_MAX_BYTES,
+    request_id: Any = _TOOLS_LIST_ID_PLACEHOLDER,
+    min_entries: list[dict[str, Any]] | None = None,
+    min_item_sizes: list[int] | None = None,
+    min_suffix_sizes: list[int] | None = None,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Pack one ``tools/list`` page starting at absolute ``start_offset`` for ``request_id``.
+
+    Returns ``(page_tools, next_cursor)`` where ``next_cursor`` is the next absolute manifest
+    offset (string) if more tools remain, or ``None`` if this page reaches the end of the catalog.
+    """
+    _validate_max_tools_list_bytes(max_total_bytes)
+    empty_no_cursor = _tools_list_response_bytes([], request_id=request_id)
+    if empty_no_cursor > max_total_bytes:
+        raise ToolManifestBudgetError(
+            f"tools/list response envelope ({empty_no_cursor} bytes) exceeds max_total_bytes ({max_total_bytes})"
+        )
+    if not manifest:
+        return [], None
+
+    if start_offset == 0:
+        for max_desc, include_cat in ((120, True), (60, True), (32, False)):
+            candidate = _build_compact_entries(manifest, max_desc=max_desc, include_catalog=include_cat)
+            if _tools_list_response_bytes(candidate, request_id=request_id) <= max_total_bytes:
+                return candidate, None
+
+    entries = (
+        min_entries
+        if min_entries is not None
+        else _build_compact_entries(manifest, max_desc=0, include_catalog=False)
+    )
+    total = len(entries)
+    if start_offset < 0 or start_offset >= total:
+        raise ValueError(f"start_offset {start_offset} out of range for manifest of size {total}")
+
+    item_sizes = (
+        min_item_sizes
+        if min_item_sizes is not None
+        else [len(_encode_json_bytes(entry)) for entry in entries]
+    )
+    if min_suffix_sizes is not None:
+        suffix_sizes = min_suffix_sizes
+    else:
+        suffix_sizes = [0] * (total + 1)
+        for i in range(total - 1, -1, -1):
+            suffix_sizes[i] = suffix_sizes[i + 1] + item_sizes[i]
+
+    # Reject unrepresentable catalogs upfront before serving any partial page: every tool must
+    # fit individually under this request_id (with nextCursor headroom for non-final tools).
+    cursor_base_cache: dict[int, int] = {}
+
+    def _base_for_cursor_digits(digits: int) -> int:
+        cached = cursor_base_cache.get(digits)
+        if cached is not None:
+            return cached
+        val = _tools_list_response_bytes([], next_cursor="0" * digits, request_id=request_id)
+        cursor_base_cache[digits] = val
+        return val
+
+    for idx_check, entry_size in enumerate(item_sizes):
+        if idx_check + 1 < total:
+            min_needed = _base_for_cursor_digits(len(str(idx_check + 1))) + entry_size
+        else:
+            min_needed = empty_no_cursor + entry_size
+        if min_needed > max_total_bytes:
+            raise ToolManifestBudgetError(
+                f"Tool {entries[idx_check]['name']!r} requires {min_needed} bytes "
+                f"(exceeds max_total_bytes={max_total_bytes})"
+            )
+
+    remaining_count = total - start_offset
+    remaining_bytes = empty_no_cursor + suffix_sizes[start_offset] + (remaining_count - 1)
+    if remaining_bytes <= max_total_bytes:
+        return entries[start_offset:], None
+
+    # Pack as many consecutive entries starting at start_offset as fit together with the exact
+    # nextCursor string (which is the next absolute offset ``end_idx``).
+    end_idx = start_offset
+    items_payload_bytes = 0
+    while end_idx < total:
+        cand_end = end_idx + 1
+        cand_items_bytes = items_payload_bytes + item_sizes[end_idx] + (1 if end_idx > start_offset else 0)
+        if cand_end == total:
+            cand_total_bytes = empty_no_cursor + cand_items_bytes
+        else:
+            cand_total_bytes = _base_for_cursor_digits(len(str(cand_end))) + cand_items_bytes
+        if cand_total_bytes <= max_total_bytes:
+            end_idx = cand_end
+            items_payload_bytes = cand_items_bytes
+        else:
+            break
+
+    if end_idx == start_offset:
+        first_cursor_len = len(str(start_offset + 1)) if (start_offset + 1) < total else 0
+        first_base = _base_for_cursor_digits(first_cursor_len) if first_cursor_len else empty_no_cursor
+        first_size = first_base + item_sizes[start_offset]
+        raise ToolManifestBudgetError(
+            f"Tool {entries[start_offset]['name']!r} requires {first_size} bytes "
+            f"(exceeds max_total_bytes={max_total_bytes})"
+        )
+
+    next_cursor = str(end_idx) if end_idx < total else None
+    return entries[start_offset:end_idx], next_cursor
 
 
 def paginate_tool_manifest(
@@ -464,11 +649,12 @@ def paginate_tool_manifest(
 
     Progressively trims prose descriptions while preserving every tool's contract-preserving
     ``inputSchema``. When the full manifest still exceeds ``max_total_bytes``, splits it into
-    sequential pages so every page's serialized JSON-RPC ``tools/list`` response (including
-    ``nextCursor`` on non-final pages and the actual ``request_id``) strictly fits within
-    ``max_total_bytes`` without dropping any tools. Raises :class:`ToolManifestBudgetError` if
-    even the empty response envelope or any single tool alone exceeds ``max_total_bytes``.
+    sequential pages using absolute manifest offsets as ``nextCursor`` so every page's serialized
+    JSON-RPC ``tools/list`` response strictly fits within ``max_total_bytes`` without dropping any
+    tools. Raises :class:`ToolManifestBudgetError` if even the empty response envelope or any
+    single tool alone exceeds ``max_total_bytes``.
     """
+    _validate_max_tools_list_bytes(max_total_bytes)
     empty_no_cursor = _tools_list_response_bytes([], request_id=request_id)
     if empty_no_cursor > max_total_bytes:
         raise ToolManifestBudgetError(
@@ -477,47 +663,38 @@ def paginate_tool_manifest(
     if not manifest:
         return []
 
-    candidate: list[dict[str, Any]] = []
-    for max_desc, include_cat in ((120, True), (60, True), (32, False), (0, False)):
-        candidate = _build_compact_entries(manifest, max_desc=max_desc, include_catalog=include_cat)
-        if _tools_list_response_bytes(candidate, request_id=request_id) <= max_total_bytes:
-            return [candidate]
+    first_page, next_cursor = _pack_tools_list_page(
+        manifest,
+        start_offset=0,
+        max_total_bytes=max_total_bytes,
+        request_id=request_id,
+    )
+    if next_cursor is None:
+        return [first_page]
 
-    item_sizes = [len(_encode_json_bytes(entry)) for entry in candidate]
-    total = len(candidate)
-    suffix_sizes = [0] * (total + 1)
+    min_entries = _build_compact_entries(manifest, max_desc=0, include_catalog=False)
+    min_item_sizes = [len(_encode_json_bytes(entry)) for entry in min_entries]
+    total = len(min_entries)
+    min_suffix_sizes = [0] * (total + 1)
     for i in range(total - 1, -1, -1):
-        suffix_sizes[i] = suffix_sizes[i + 1] + item_sizes[i]
+        min_suffix_sizes[i] = min_suffix_sizes[i + 1] + min_item_sizes[i]
 
-    pages: list[list[dict[str, Any]]] = []
-    idx = 0
-    while idx < total:
-        remaining_count = total - idx
-        remaining_bytes = empty_no_cursor + suffix_sizes[idx] + (remaining_count - 1)
-        if remaining_bytes <= max_total_bytes:
-            pages.append(candidate[idx:])
-            break
-
-        next_cursor = str(len(pages) + 1)
-        base_with_cursor = _tools_list_response_bytes([], next_cursor=next_cursor, request_id=request_id)
-        first_size = base_with_cursor + item_sizes[idx]
-        if first_size > max_total_bytes:
-            raise ToolManifestBudgetError(
-                f"Tool {candidate[idx]['name']!r} requires {first_size} bytes "
-                f"(exceeds max_total_bytes={max_total_bytes})"
-            )
-        page: list[dict[str, Any]] = [candidate[idx]]
-        page_bytes = first_size
-        idx += 1
-        while idx < total:
-            next_size = page_bytes + 1 + item_sizes[idx]
-            if next_size <= max_total_bytes:
-                page.append(candidate[idx])
-                page_bytes = next_size
-                idx += 1
-            else:
-                break
+    pages: list[list[dict[str, Any]]] = [first_page]
+    offset = int(next_cursor)
+    while offset < total:
+        page, next_cursor = _pack_tools_list_page(
+            manifest,
+            start_offset=offset,
+            max_total_bytes=max_total_bytes,
+            request_id=request_id,
+            min_entries=min_entries,
+            min_item_sizes=min_item_sizes,
+            min_suffix_sizes=min_suffix_sizes,
+        )
         pages.append(page)
+        if next_cursor is None:
+            break
+        offset = int(next_cursor)
     return pages
 
 
@@ -533,6 +710,7 @@ def compact_tool_manifest(
     prose descriptions only when needed so late-alphabet tools (``read_file``, ``terminal``,
     ``tool_describe``) are never cut off.
     """
+    _validate_max_tools_list_bytes(max_total_bytes)
     if not manifest:
         return []
 
@@ -712,18 +890,23 @@ class HermesMCPServer:
         *,
         max_tools_list_bytes: int = DEFAULT_MCP_TOOLS_LIST_MAX_BYTES,
     ) -> None:
+        _validate_max_tools_list_bytes(max_tools_list_bytes)
         self.manifest = list(manifest)
         self._max_tools_list_bytes = max_tools_list_bytes
-        self._pages_cache: dict[int, list[list[dict[str, Any]]]] = {}
-        self._default_pages: list[list[dict[str, Any]]] | None = None
+        self._min_compact_entries = _build_compact_entries(
+            self.manifest, max_desc=0, include_catalog=False
+        )
+        self._min_compact_item_sizes = [len(_encode_json_bytes(entry)) for entry in self._min_compact_entries]
+        total = len(self._min_compact_entries)
+        self._min_compact_suffix_sizes = [0] * (total + 1)
+        for i in range(total - 1, -1, -1):
+            self._min_compact_suffix_sizes[i] = self._min_compact_suffix_sizes[i + 1] + self._min_compact_item_sizes[i]
         try:
-            self._default_pages = paginate_tool_manifest(
+            self.compact_pages = paginate_tool_manifest(
                 self.manifest, max_total_bytes=max_tools_list_bytes
             )
-            self.compact_pages = self._default_pages
             self.compact_manifest = [tool for page in self.compact_pages for tool in page]
         except ToolManifestBudgetError:
-            self._default_pages = None
             self.compact_pages = []
             self.compact_manifest = compact_tool_manifest(
                 self.manifest, max_total_bytes=max_tools_list_bytes
@@ -751,24 +934,21 @@ class HermesMCPServer:
         )
         self._thread.start()
 
-    def _get_tools_list_pages(self, req_id: Any) -> list[list[dict[str, Any]]]:
-        req_id_bytes = len(_encode_json_bytes(req_id))
-        with self._lock:
-            if req_id_bytes <= _DEFAULT_TOOLS_LIST_ID_BYTES and self._default_pages is not None:
-                return self._default_pages
-            cached = self._pages_cache.get(req_id_bytes)
-            if cached is not None:
-                return cached
-        pages = paginate_tool_manifest(
+    def _get_tools_list_page(
+        self,
+        req_id: Any,
+        *,
+        start_offset: int,
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        return _pack_tools_list_page(
             self.manifest,
+            start_offset=start_offset,
             max_total_bytes=self._max_tools_list_bytes,
             request_id=req_id,
+            min_entries=self._min_compact_entries,
+            min_item_sizes=self._min_compact_item_sizes,
+            min_suffix_sizes=self._min_compact_suffix_sizes,
         )
-        with self._lock:
-            if len(self._pages_cache) >= _MAX_PAGES_CACHE_ENTRIES:
-                self._pages_cache.clear()
-            self._pages_cache[req_id_bytes] = pages
-        return pages
 
     def _start_server(self) -> _ThreadingHTTPServer:
         owner = self
@@ -889,8 +1069,26 @@ class HermesMCPServer:
                             )
                         )
                         return
+                    cursor = params.get("cursor")
+                    if cursor is None:
+                        start_offset = 0
+                    else:
+                        start_offset = _parse_tools_list_cursor(cursor, len(owner.manifest))
+                        if start_offset is None:
+                            self._send_json(
+                                _build_bounded_error_payload(
+                                    req_id,
+                                    code=-32602,
+                                    message="Invalid cursor",
+                                    max_bytes=owner._max_tools_list_bytes,
+                                )
+                            )
+                            return
                     try:
-                        pages = owner._get_tools_list_pages(req_id) or [[]]
+                        page_tools, next_cursor = owner._get_tools_list_page(
+                            req_id,
+                            start_offset=start_offset,
+                        )
                     except ToolManifestBudgetError:
                         self._send_json(
                             _build_bounded_error_payload(
@@ -901,24 +1099,9 @@ class HermesMCPServer:
                             )
                         )
                         return
-                    cursor = params.get("cursor")
-                    if cursor is None:
-                        page_idx = 0
-                    else:
-                        page_idx = _parse_tools_list_cursor(cursor, len(pages))
-                        if page_idx is None:
-                            self._send_json(
-                                _build_bounded_error_payload(
-                                    req_id,
-                                    code=-32602,
-                                    message="Invalid cursor",
-                                    max_bytes=owner._max_tools_list_bytes,
-                                )
-                            )
-                            return
-                    list_result: dict[str, Any] = {"tools": pages[page_idx]}
-                    if page_idx + 1 < len(pages):
-                        list_result["nextCursor"] = str(page_idx + 1)
+                    list_result: dict[str, Any] = {"tools": page_tools}
+                    if next_cursor is not None:
+                        list_result["nextCursor"] = next_cursor
                     response_payload = {
                         "jsonrpc": "2.0",
                         "id": req_id,

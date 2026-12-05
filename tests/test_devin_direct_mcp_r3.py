@@ -537,7 +537,7 @@ def test_tools_list_paginates_200_tools_within_7500_byte_wire_limit_without_drop
                 collected.extend(result["tools"])
                 page_num += 1
                 if "nextCursor" in result:
-                    assert result["nextCursor"] == str(page_num)
+                    assert result["nextCursor"] == str(len(collected))
                     cursor = result["nextCursor"]
                 else:
                     break
@@ -553,7 +553,7 @@ def test_tools_list_paginates_200_tools_within_7500_byte_wire_limit_without_drop
             assert collected[-1]["inputSchema"]["properties"]["limit"] == {"type": "integer", "exclusiveMinimum": 0}
 
         # Out-of-range cursor and huge 5,000-digit cursor return -32602 with fixed "Invalid cursor".
-        for bad_cursor in (str(len(pages)), "9" * 5000):
+        for bad_cursor in (str(len(manifest)), "9" * 5000):
             st_bad, raw_bad, bad_res = _post_raw(
                 srv.url,
                 {"jsonrpc": "2.0", "id": 99, "method": "tools/list", "params": {"cursor": bad_cursor}},
@@ -728,3 +728,122 @@ def test_build_tool_manifest_signature_distinguishes_aliased_name_from_literal_a
     _, _, _, sig_literal_again = mcp_mod.build_tool_manifest([_make_tool(alias)])
     assert sig_long == sig_long_again
     assert sig_literal == sig_literal_again
+
+
+# --- Astra r5 regressions: offset cursor continuity, logical-constraint unions, min cap ---
+
+
+def test_tools_list_alternating_request_id_lengths_never_omits_or_duplicates_tools(mcp_mod):
+    """Astra r5 Medium #1: changing JSON-RPC id length across pages preserves exact tool order."""
+    tools = [
+        _make_tool(
+            f"tool_{i:03d}",
+            description="",
+            parameters={
+                "type": "object",
+                "properties": {"q": {"type": "string"}},
+                "required": ["q"],
+            },
+        )
+        for i in range(180)
+    ]
+    manifest, _h2m, m2h, _sig = mcp_mod.build_tool_manifest(tools)
+    srv = mcp_mod.HermesMCPServer(manifest, m2h, on_tool_call=lambda _c: None, max_tools_list_bytes=7500)
+    try:
+        # Alternate between a 256-char id and short integer ids across continuation requests.
+        id_sequence = ["x" * 256, 2, "y" * 256, 4, "z" * 256, 6]
+        collected: list[str] = []
+        page_lengths: list[int] = []
+        cursor: str | None = None
+        step = 0
+        while True:
+            req_id = id_sequence[step % len(id_sequence)]
+            params = {"cursor": cursor} if cursor is not None else {}
+            st, raw, parsed = _post_raw(
+                srv.url,
+                {"jsonrpc": "2.0", "id": req_id, "method": "tools/list", "params": params},
+            )
+            assert st == 200
+            assert "error" not in parsed
+            assert parsed["id"] == req_id
+            assert len(raw) <= 7500
+            batch = [t["name"] for t in parsed["result"]["tools"]]
+            page_lengths.append(len(batch))
+            collected.extend(batch)
+            cursor = parsed["result"].get("nextCursor")
+            if cursor is None:
+                break
+            assert cursor == str(len(collected))
+            step += 1
+
+        assert len(page_lengths) >= 2
+        assert collected == [f"tool_{i:03d}" for i in range(180)]
+    finally:
+        srv.close()
+
+
+def test_nullable_union_preserved_under_logical_constraints_and_defs(mcp_mod):
+    """Astra r5 Medium #2: nullable collapsing must never broaden logical constraints like ``not``."""
+    raw_schema = {
+        "type": "object",
+        "$defs": {
+            "MaybeStr": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        },
+        "properties": {
+            "banned_str_or_null": {
+                "not": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            },
+            "conditional_field": {
+                "if": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                "then": {"const": "ok"},
+            },
+            "ordinary_nullable": {
+                "anyOf": [{"type": "string"}, {"type": "null"}],
+                "description": "Regular nullable property.",
+            },
+        },
+    }
+    manifest, _h2m, m2h, _sig = mcp_mod.build_tool_manifest(
+        [_make_tool("logic_tool", parameters=raw_schema)]
+    )
+    srv = mcp_mod.HermesMCPServer(manifest, m2h, on_tool_call=lambda _c: None)
+    try:
+        st, _raw, parsed = _post_raw(
+            srv.url, {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+        )
+        assert st == 200
+        schema = parsed["result"]["tools"][0]["inputSchema"]
+        # Under `not`, `if`, and `$defs`, the nullable union MUST be preserved verbatim.
+        assert schema["properties"]["banned_str_or_null"] == {
+            "not": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        }
+        assert schema["properties"]["conditional_field"] == {
+            "if": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "then": {"const": "ok"},
+        }
+        assert schema["$defs"]["MaybeStr"] == {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        # Ordinary positive property nullable union still simplifies safely.
+        assert schema["properties"]["ordinary_nullable"] == {"type": "string"}
+    finally:
+        srv.close()
+
+
+def test_rejects_max_tools_list_bytes_below_minimum_error_envelope(mcp_mod):
+    """Astra r5 Low #1: reject configured caps below the shortest bounded JSON-RPC error."""
+    min_cap = mcp_mod.MIN_MCP_TOOLS_LIST_MAX_BYTES
+    assert min_cap > 64
+
+    for bad_cap in (64, min_cap - 1, 0, -1, True):
+        with pytest.raises(ValueError):
+            mcp_mod.paginate_tool_manifest([], max_total_bytes=bad_cap)
+        with pytest.raises(ValueError):
+            mcp_mod.compact_tool_manifest([], max_total_bytes=bad_cap)
+        with pytest.raises(ValueError):
+            mcp_mod._build_bounded_error_payload(1, code=-32000, message="too long", max_bytes=bad_cap)
+        with pytest.raises(ValueError):
+            mcp_mod.HermesMCPServer([], {}, on_tool_call=lambda _c: None, max_tools_list_bytes=bad_cap)
+
+    # At the exact minimum accepted cap, the shortest fallback error fits strictly <= min_cap.
+    for code in (-32000, -32602):
+        err = mcp_mod._build_bounded_error_payload("r" * 200, code=code, message="Longer error message", max_bytes=min_cap)
+        assert len(mcp_mod._encode_json_bytes(err)) <= min_cap
