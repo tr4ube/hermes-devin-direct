@@ -229,21 +229,32 @@ def test_stats_refuses_wrong_owner_and_unsafe_parent_dir_and_trailing_slash(clie
     owned_file.write_text("UNCHANGED\n", encoding="utf-8")
     os.chmod(owned_file, 0o644)
     real_fstat = os.fstat
+    target_stat = os.stat(owned_file)
     fake_other_uid = os.geteuid() + 1
 
     def _spoof_file_uid(fd):
         st = real_fstat(fd)
-        if stat.S_ISREG(st.st_mode):
-            return types.SimpleNamespace(
-                st_mode=st.st_mode,
-                st_nlink=st.st_nlink,
-                st_uid=fake_other_uid,
+        if st.st_ino == target_stat.st_ino and st.st_dev == target_stat.st_dev:
+            return os.stat_result(
+                (
+                    st.st_mode,
+                    st.st_ino,
+                    st.st_dev,
+                    st.st_nlink,
+                    fake_other_uid,
+                    st.st_gid,
+                    st.st_size,
+                    st.st_atime,
+                    st.st_mtime,
+                    st.st_ctime,
+                )
             )
         return st
 
-    monkeypatch.setattr(client_mod.os, "fstat", _spoof_file_uid)
-    monkeypatch.setenv("HERMES_DEVIN_DIRECT_STATS", str(owned_file))
-    client_mod._append_stats_record({"tool_count": 1})
+    with monkeypatch.context() as mp:
+        mp.setattr(client_mod.os, "fstat", _spoof_file_uid)
+        mp.setenv("HERMES_DEVIN_DIRECT_STATS", str(owned_file))
+        client_mod._append_stats_record({"tool_count": 1})
     assert owned_file.read_text(encoding="utf-8") == "UNCHANGED\n"
     assert stat.S_IMODE(os.stat(owned_file).st_mode) == 0o644
 
