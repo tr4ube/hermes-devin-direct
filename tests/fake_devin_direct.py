@@ -58,9 +58,8 @@ def _log(entry: dict) -> None:
     path = os.environ.get("FAKE_DEVIN_LOG")
     if path:
         entry = {"pid": os.getpid(), "ts": time.monotonic(), **entry}
-        with _LOG_LOCK:
-            with open(path, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(entry) + "\n")
+        with _LOG_LOCK, open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry) + "\n")
 
 
 def _send(msg: dict) -> None:
@@ -275,12 +274,12 @@ def _acp(argv: list[str]) -> int:
                 target_url = mcp_url
                 delay_s = mcp_handshake_delay
 
-                def _delayed_mcp_handshake() -> None:
+                def _delayed_mcp_handshake(delay_s: float = delay_s, target_url: str = target_url) -> None:
                     try:
                         time.sleep(delay_s)
                         _mcp_initialize_and_log(target_url, state=mcp_state, lock=mcp_lock)
-                    except Exception:
-                        pass
+                    except Exception:  # noqa: BLE001
+                        return
 
                 threading.Thread(target=_delayed_mcp_handshake, daemon=True, name="fake-devin-delayed-mcp").start()
         elif method == "session/set_config_option":

@@ -42,16 +42,21 @@ try:
         classify_api_error,
     )
     from .mcp_server import (
-        HermesMCPServer,
         MCP_SERVER_NAME,
         MCP_TOOL_PREFIX,
+        HermesMCPServer,
         build_tool_manifest,
         compact_input_schema,
         compact_tool_manifest,
         format_inline_tool_catalog,
         format_tool_instructions,
     )
-    from .session import BUILTIN_DENY_RULES, BUILTIN_DISABLED_TOOLS, DevinSession, build_devin_config
+    from .session import (
+        BUILTIN_DENY_RULES,
+        BUILTIN_DISABLED_TOOLS,
+        DevinSession,
+        build_devin_config,
+    )
 except ImportError:
     from client import (
         ARGS_ENV_VAR,
@@ -73,16 +78,54 @@ except ImportError:
         classify_api_error,
     )
     from mcp_server import (
-        HermesMCPServer,
         MCP_SERVER_NAME,
         MCP_TOOL_PREFIX,
+        HermesMCPServer,
         build_tool_manifest,
         compact_input_schema,
         compact_tool_manifest,
         format_inline_tool_catalog,
         format_tool_instructions,
     )
-    from session import BUILTIN_DENY_RULES, BUILTIN_DISABLED_TOOLS, DevinSession, build_devin_config
+    from session import (
+        BUILTIN_DENY_RULES,
+        BUILTIN_DISABLED_TOOLS,
+        DevinSession,
+        build_devin_config,
+    )
+
+__all__ = [
+    "ARGS_ENV_VAR",
+    "BUILTIN_DENY_RULES",
+    "BUILTIN_DISABLED_TOOLS",
+    "COMMAND_ENV_VARS",
+    "DEFAULT_ARGS",
+    "DEFAULT_COMMAND",
+    "MCP_SERVER_NAME",
+    "MCP_TOOL_PREFIX",
+    "PROVIDER_ID",
+    "STATS_ENV_VAR",
+    "DevinAuthError",
+    "DevinCLIMissingError",
+    "DevinCancelledError",
+    "DevinDirectClient",
+    "DevinDirectError",
+    "DevinProcessError",
+    "DevinRateLimitError",
+    "DevinRefusalError",
+    "DevinSession",
+    "DevinTimeoutError",
+    "HermesMCPServer",
+    "build_devin_config",
+    "build_tool_manifest",
+    "classify_api_error",
+    "compact_input_schema",
+    "compact_tool_manifest",
+    "devin_direct",
+    "format_inline_tool_catalog",
+    "format_tool_instructions",
+    "resolve_command",
+]
 
 PROVIDER_ID = "devin-direct"
 LOGIN_ARGS: tuple[str, ...] = ("auth", "login")

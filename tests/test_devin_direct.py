@@ -324,7 +324,7 @@ def test_cancel_kills_entire_process_tree(direct_module, fake_direct_devin, tmp_
                 messages=[{"role": "user", "content": f"SPAWN_CHILD_AND_HANG:{pidfile}"}],
                 timeout=30,
             )
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001
             errors.append(exc)
 
     worker = threading.Thread(target=_run)
@@ -1383,7 +1383,7 @@ def test_compact_inline_catalog_and_tools_list_keep_all_tools_under_truncation_b
         ]
     )
 
-    manifest, _h2m, m2h, _sig = direct_module.build_tool_manifest(verbose_tools)
+    manifest, _h2m, _m2h, _sig = direct_module.build_tool_manifest(verbose_tools)
     raw_list_bytes = len(json.dumps({"tools": manifest}, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     compact_list = direct_module.compact_tool_manifest(manifest)
     compact_list_bytes = len(json.dumps({"tools": compact_list}, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))

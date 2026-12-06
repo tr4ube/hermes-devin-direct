@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import contextlib
 import itertools
 import json
 import logging
@@ -29,7 +30,12 @@ try:
         DevinRefusalError,
         DevinTimeoutError,
     )
-    from .mcp_server import HermesMCPServer, MCP_SERVER_NAME, MCP_TOOL_PREFIX, ParkedToolCall
+    from .mcp_server import (
+        MCP_SERVER_NAME,
+        MCP_TOOL_PREFIX,
+        HermesMCPServer,
+        ParkedToolCall,
+    )
     from .process_tree import kill_process_tree, own_process_group, unreaped
 except ImportError:
     from errors import (
@@ -42,7 +48,12 @@ except ImportError:
         DevinRefusalError,
         DevinTimeoutError,
     )
-    from mcp_server import HermesMCPServer, MCP_SERVER_NAME, MCP_TOOL_PREFIX, ParkedToolCall
+    from mcp_server import (
+        MCP_SERVER_NAME,
+        MCP_TOOL_PREFIX,
+        HermesMCPServer,
+        ParkedToolCall,
+    )
     from process_tree import kill_process_tree, own_process_group, unreaped
 
 logger = logging.getLogger(__name__)
@@ -148,10 +159,8 @@ def _cleanup_all_sessions() -> None:
     with _LIVE_SESSIONS_LOCK:
         sessions = list(_LIVE_SESSIONS)
     for session in sessions:
-        try:
+        with contextlib.suppress(Exception):
             session.close()
-        except Exception:
-            pass
 
 
 atexit.register(_cleanup_all_sessions)
@@ -181,7 +190,7 @@ def _sanitized_base_env(explicit_env: dict[str, str] | None = None) -> dict[str,
                 import pwd
 
                 user = pwd.getpwuid(os.getuid()).pw_name
-            except Exception:
+            except (ImportError, KeyError, OSError):
                 user = ""
         if user:
             env.setdefault("USER", user)
@@ -671,13 +680,11 @@ class DevinSession:
                 text = line.rstrip("\n")
                 if text:
                     self._stderr_tail.append(text)
-        except Exception:
+        except OSError:
             pass
         finally:
-            try:
+            with contextlib.suppress(OSError):
                 proc.stderr.close()
-            except Exception:
-                pass
 
     def _stderr_snippet(self) -> str:
         if not self._stderr_tail:
@@ -702,15 +709,13 @@ class DevinSession:
                     continue
                 self._dispatch_incoming(msg)
         except Exception:
-            pass
+            logger.debug("Devin stdout pump stopped", exc_info=True)
         finally:
             if os.name != "nt" and hasattr(os, "waitid") and unreaped(proc, block=False):
                 # Do not kill if still exiting normally; wait briefly.
                 pass
-            try:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
                 proc.wait(timeout=1.0)
-            except Exception:
-                pass
             with self._state_lock:
                 waiters = list(self._rpc_waiters.values())
                 self._rpc_waiters.clear()
@@ -784,10 +789,8 @@ class DevinSession:
                 "id": msg_id,
                 "error": {"code": -32601, "message": f"Method '{method}' is disabled by Hermes."},
             }
-        try:
+        with contextlib.suppress(DevinDirectError, OSError):
             self._write_json(response)
-        except Exception:
-            pass
 
     def _rpc_sync(self, method: str, params: dict[str, Any], *, deadline: float) -> Any:
         req_id = next(self._req_ids)
@@ -925,7 +928,7 @@ class DevinSession:
     def send_cancel_best_effort(self) -> None:
         if not self.session_id or self._closed.is_set():
             return
-        try:
+        with contextlib.suppress(DevinDirectError, OSError):
             self._write_json(
                 {
                     "jsonrpc": "2.0",
@@ -933,8 +936,6 @@ class DevinSession:
                     "params": {"sessionId": self.session_id},
                 }
             )
-        except Exception:
-            pass
 
     def close(self) -> None:
         with self._state_lock:
@@ -953,29 +954,21 @@ class DevinSession:
         self._turn_events.put(("eof", None))
 
         if self.mcp_server is not None:
-            try:
+            with contextlib.suppress(Exception):
                 self.mcp_server.close()
-            except Exception:
-                pass
             self.mcp_server = None
 
         proc = self.process
         if proc is not None:
             kill_process_tree(proc)
-            try:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
                 proc.wait(timeout=3.0)
-            except Exception:
-                pass
             for pipe in (proc.stdin, proc.stdout, proc.stderr):
                 if pipe is not None and not pipe.closed:
-                    try:
+                    with contextlib.suppress(OSError):
                         pipe.close()
-                    except Exception:
-                        pass
 
         if self._temp_dir is not None:
-            try:
+            with contextlib.suppress(OSError):
                 self._temp_dir.cleanup()
-            except Exception:
-                pass
             self._temp_dir = None

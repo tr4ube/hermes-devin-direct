@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import http.server
@@ -12,8 +13,9 @@ import socketserver
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any
 
 MCP_SERVER_NAME = "hermes"
 MCP_TOOL_PREFIX = f"mcp__{MCP_SERVER_NAME}__"
@@ -238,9 +240,8 @@ def _schema_contains_ref(node: Any) -> bool:
         elif key in _SCHEMA_LIST_KEYS:
             if isinstance(value, list) and any(_schema_contains_ref(it) for it in value):
                 return True
-        elif key in _SUBSCHEMA_KEYS:
-            if isinstance(value, dict) and _schema_contains_ref(value):
-                return True
+        elif key in _SUBSCHEMA_KEYS and isinstance(value, dict) and _schema_contains_ref(value):
+            return True
     return False
 
 
@@ -1250,12 +1251,8 @@ class HermesMCPServer:
             return
         self._closed.set()
         self.abort_parked("Hermes MCP server closed.")
-        try:
+        with contextlib.suppress(Exception):
             self._server.shutdown()
-        except Exception:
-            pass
-        try:
+        with contextlib.suppress(Exception):
             self._server.server_close()
-        except Exception:
-            pass
         self._thread.join(timeout=2.0)

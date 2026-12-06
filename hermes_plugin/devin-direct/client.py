@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import inspect
 import json
@@ -15,22 +16,19 @@ import threading
 import time
 import uuid
 import weakref
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from types import SimpleNamespace
-from typing import Any, Iterator
+from typing import Any
 
 try:
     from .errors import (
         DevinCancelledError,
-        DevinDirectError,
         DevinProcessError,
         DevinRefusalError,
-        DevinTimeoutError,
     )
     from .mcp_server import (
         DEFERRED_BRIDGE_TOOL_NAMES,
         MCP_SERVER_NAME,
-        MCP_TOOL_PREFIX,
         build_tool_manifest,
         format_inline_tool_catalog,
     )
@@ -43,15 +41,12 @@ try:
 except ImportError:
     from errors import (
         DevinCancelledError,
-        DevinDirectError,
         DevinProcessError,
         DevinRefusalError,
-        DevinTimeoutError,
     )
     from mcp_server import (
         DEFERRED_BRIDGE_TOOL_NAMES,
         MCP_SERVER_NAME,
-        MCP_TOOL_PREFIX,
         build_tool_manifest,
         format_inline_tool_catalog,
     )
@@ -238,7 +233,7 @@ def _append_stats_record(record: dict[str, Any]) -> None:
                         os.close(cur_fd)
                     except OSError:
                         pass
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         logger.debug("Failed writing %s record: %s", STATS_ENV_VAR, exc)
 
 
@@ -591,7 +586,7 @@ def _extract_base_stats_metadata(kwargs: dict[str, Any]) -> tuple[list[str], int
     try:
         manifest, _h2m, mcp_to_hermes, _sig = build_tool_manifest(tools)
         tool_names = [mcp_to_hermes.get(item["name"], item["name"]) for item in manifest]
-    except Exception:
+    except Exception:  # noqa: BLE001
         tool_names = []
 
     tools_json_bytes = 0
@@ -603,7 +598,7 @@ def _extract_base_stats_metadata(kwargs: dict[str, Any]) -> tuple[list[str], int
                 separators=(",", ":"),
             ).encode("utf-8")
         )
-    except Exception:
+    except Exception:  # noqa: BLE001
         tools_json_bytes = 0
 
     system_prompt_chars = 0
@@ -622,7 +617,7 @@ def _extract_base_stats_metadata(kwargs: dict[str, Any]) -> tuple[list[str], int
                 else:
                     break
             system_prompt_chars = len("\n\n".join(system_parts))
-    except Exception:
+    except Exception:  # noqa: BLE001
         system_prompt_chars = 0
 
     return tool_names, tools_json_bytes, system_prompt_chars
@@ -742,7 +737,7 @@ class _ActiveRequest:
             initial_prompt_bytes = int(getattr(session, "initial_prompt_bytes", 0) or 0)
             try:
                 new_native = list(session.native_tool_calls[native_calls_before:])
-            except Exception:
+            except Exception:  # noqa: BLE001
                 new_native = []
 
         sanitized_called = _sanitize_called_tools([*new_native, *called_tools], set(tool_names))
@@ -809,10 +804,10 @@ class Stream:
                 self._advancing.release()
         self._request.finalize()
 
-    def __enter__(self) -> Stream:
+    def __enter__(self) -> Stream:  # noqa: PYI034
         return self
 
-    def __exit__(self, *_: Any) -> None:
+    def __exit__(self, *_: object) -> None:
         self.close()
 
 
@@ -844,10 +839,10 @@ class AsyncStream:
     async def aclose(self) -> None:
         self._stream.close()
 
-    async def __aenter__(self) -> AsyncStream:
+    async def __aenter__(self) -> AsyncStream:  # noqa: PYI034
         return self
 
-    async def __aexit__(self, *_: Any) -> None:
+    async def __aexit__(self, *_: object) -> None:
         await self.aclose()
 
 
@@ -945,9 +940,7 @@ class DevinDirectClient:
         with self._lock:
             kept: list[DevinSession] = []
             for session in self._sessions:
-                if not session.alive():
-                    expired.append(session)
-                elif not session.in_use and (now - session.last_used) >= self.idle_timeout:
+                if not session.alive() or (not session.in_use and (now - session.last_used) >= self.idle_timeout):
                     expired.append(session)
                 else:
                     kept.append(session)
@@ -994,10 +987,8 @@ class DevinDirectClient:
         for req in requests:
             stream = req.stream() if req.stream is not None else None
             if stream is not None:
-                try:
+                with contextlib.suppress(Exception):
                     stream.close()
-                except Exception:
-                    pass
             req.finalize()
         with self._lock:
             sessions = list(self._sessions)

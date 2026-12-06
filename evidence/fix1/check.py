@@ -1,17 +1,21 @@
-import os, sys, time, tempfile, pathlib
+import os
+import pathlib
+import sys
+import tempfile
+import time
 from unittest.mock import patch
 
 R = pathlib.Path('/home/tr4ube/src/hermes-devin-direct-wt-build')
 sys.path.insert(0, str(R / 'hermes_plugin/devin-direct'))
-from client import DevinDirectClient
 import session
+from client import DevinDirectClient
 
 
 def msg(t):
-    return dict(role='user', content=t)
+    return {'role': 'user', 'content': t}
 
 
-tools = [dict(type='function', function=dict(name='terminal', parameters={'type': 'object'}))]
+tools = [{'type': 'function', 'function': {'name': 'terminal', 'parameters': {'type': 'object'}}}]
 
 with tempfile.TemporaryDirectory() as d:
     os.environ['HERMES_HOME'] = d
@@ -31,7 +35,7 @@ with tempfile.TemporaryDirectory() as d:
         sa_pid = c.active_sessions()[0].pid if c.active_sessions() else None
         b = run(start)
         sb_pid = c.active_sessions()[-1].pid if c.active_sessions() else None
-        follow = run(start + [dict(role='assistant', content=a.choices[0].message.content), msg('A followup')])
+        follow = run(start + [{'role': 'assistant', 'content': a.choices[0].message.content}, msg('A followup')])
         print(
             'idless requests: same_first_reply',
             a.choices[0].message.content == b.choices[0].message.content,
@@ -76,8 +80,8 @@ with tempfile.TemporaryDirectory() as d:
             old = next(s for s in c.active_sessions() if s.hermes_session_id == 'steer')
             answer = first.choices[0].message
             hist = parked + [
-                dict(role='assistant', content=answer.content, tool_calls=[x.model_dump() for x in answer.tool_calls]),
-                dict(role='tool', tool_call_id=answer.tool_calls[0].id, content='permission denied', is_error=True),
+                {'role': 'assistant', 'content': answer.content, 'tool_calls': [x.model_dump() for x in answer.tool_calls]},
+                {'role': 'tool', 'tool_call_id': answer.tool_calls[0].id, 'content': 'permission denied', 'is_error': True},
             ]
             if change == 'steer':
                 hist.append(msg('steer'))
@@ -97,5 +101,5 @@ with tempfile.TemporaryDirectory() as d:
             try:
                 env_out = session._sanitized_base_env()
                 print('env helper failure retains dummy GH_TOKEN:', 'GH_TOKEN' in env_out)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 print('env helper failure raised:', type(exc).__name__, getattr(exc, 'status_code', None), str(exc))

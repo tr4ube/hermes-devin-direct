@@ -10,7 +10,7 @@ tool-call round trips, native-tool audit counts, and leftover-process checks int
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+import contextlib
 import importlib
 import json
 import os
@@ -20,9 +20,11 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PLUGIN_SRC = REPO_ROOT / "hermes_plugin" / "devin-direct"
@@ -185,7 +187,7 @@ def _run_allowed_terminal_command(args: Any) -> tuple[str, bool, bool]:
             True,
             False,
         )
-    proc = subprocess.run(["date"], shell=False, capture_output=True, text=True, timeout=10)
+    proc = subprocess.run(["date"], shell=False, capture_output=True, text=True, timeout=10, check=False)
     return (proc.stdout + proc.stderr).strip(), proc.returncode != 0, True
 
 
@@ -317,16 +319,12 @@ def _synthetic_large_catalog_scope(registry: Any, *, enabled: bool) -> Iterator[
         yield server_names, len(registered_names)
     finally:
         for tool_name in registered_names:
-            try:
+            with contextlib.suppress(Exception):
                 registry.deregister(tool_name, scope=scope)
-            except Exception:
-                pass
-        try:
+        with contextlib.suppress(Exception):
             model_tools = importlib.import_module("model_tools")
             if hasattr(model_tools, "_clear_tool_defs_cache"):
                 model_tools._clear_tool_defs_cache()
-        except Exception:
-            pass
 
 
 def _watched_user_devin_dirs() -> list[Path]:
