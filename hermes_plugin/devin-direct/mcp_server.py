@@ -946,25 +946,12 @@ class HermesMCPServer:
         _validate_max_tools_list_bytes(max_tools_list_bytes)
         self.manifest = list(manifest)
         self._max_tools_list_bytes = max_tools_list_bytes
-        self._min_compact_entries = _build_compact_entries(
-            self.manifest, max_desc=0, include_catalog=False
-        )
-        self._min_compact_item_sizes = [len(_encode_json_bytes(entry)) for entry in self._min_compact_entries]
-        total = len(self._min_compact_entries)
-        self._min_compact_suffix_sizes = [0] * (total + 1)
-        for i in range(total - 1, -1, -1):
-            self._min_compact_suffix_sizes[i] = self._min_compact_suffix_sizes[i + 1] + self._min_compact_item_sizes[i]
-        self._max_single_tool_overhead = _compute_max_single_tool_overhead(self._min_compact_item_sizes)
-        try:
-            self.compact_pages = paginate_tool_manifest(
-                self.manifest, max_total_bytes=max_tools_list_bytes
-            )
-            self.compact_manifest = [tool for page in self.compact_pages for tool in page]
-        except ToolManifestBudgetError:
-            self.compact_pages = []
-            self.compact_manifest = compact_tool_manifest(
-                self.manifest, max_total_bytes=max_tools_list_bytes
-            )
+        self._min_compact_entries: list[dict[str, Any]] | None = None
+        self._min_compact_item_sizes: list[int] | None = None
+        self._min_compact_suffix_sizes: list[int] | None = None
+        self._max_single_tool_overhead: tuple[int, int] | None = None
+        self._compact_pages_cache: list[list[dict[str, Any]]] | None = None
+        self._compact_manifest_cache: list[dict[str, Any]] | None = None
         self.mcp_to_hermes = dict(mcp_to_hermes)
         self.instructions = format_tool_instructions(self.manifest, self.mcp_to_hermes)
         self._on_tool_call = on_tool_call
@@ -988,21 +975,79 @@ class HermesMCPServer:
         )
         self._thread.start()
 
+    def _ensure_min_compact_index(
+        self,
+    ) -> tuple[list[dict[str, Any]], list[int], list[int], tuple[int, int]]:
+        with self._lock:
+            if (
+                self._min_compact_entries is None
+                or self._min_compact_item_sizes is None
+                or self._min_compact_suffix_sizes is None
+                or self._max_single_tool_overhead is None
+            ):
+                entries = _build_compact_entries(
+                    self.manifest, max_desc=0, include_catalog=False
+                )
+                item_sizes = [len(_encode_json_bytes(entry)) for entry in entries]
+                total = len(entries)
+                suffix_sizes = [0] * (total + 1)
+                for i in range(total - 1, -1, -1):
+                    suffix_sizes[i] = suffix_sizes[i + 1] + item_sizes[i]
+                max_overhead = _compute_max_single_tool_overhead(item_sizes)
+                self._min_compact_entries = entries
+                self._min_compact_item_sizes = item_sizes
+                self._min_compact_suffix_sizes = suffix_sizes
+                self._max_single_tool_overhead = max_overhead
+            return (
+                self._min_compact_entries,
+                self._min_compact_item_sizes,
+                self._min_compact_suffix_sizes,
+                self._max_single_tool_overhead,
+            )
+
+    def _ensure_compact_views(self) -> tuple[list[list[dict[str, Any]]], list[dict[str, Any]]]:
+        with self._lock:
+            if self._compact_pages_cache is None or self._compact_manifest_cache is None:
+                try:
+                    pages = paginate_tool_manifest(
+                        self.manifest, max_total_bytes=self._max_tools_list_bytes
+                    )
+                    flat = [tool for page in pages for tool in page]
+                except ToolManifestBudgetError:
+                    pages = []
+                    flat = compact_tool_manifest(
+                        self.manifest, max_total_bytes=self._max_tools_list_bytes
+                    )
+                self._compact_pages_cache = pages
+                self._compact_manifest_cache = flat
+            return self._compact_pages_cache, self._compact_manifest_cache
+
+    @property
+    def compact_pages(self) -> list[list[dict[str, Any]]]:
+        pages, _ = self._ensure_compact_views()
+        return pages
+
+    @property
+    def compact_manifest(self) -> list[dict[str, Any]]:
+        _, flat = self._ensure_compact_views()
+        return flat
+
     def _get_tools_list_page(
         self,
         req_id: Any,
         *,
         start_offset: int,
     ) -> tuple[list[dict[str, Any]], str | None]:
+        min_entries, min_item_sizes, min_suffix_sizes, max_overhead = self._ensure_min_compact_index()
         return _pack_tools_list_page(
             self.manifest,
             start_offset=start_offset,
             max_total_bytes=self._max_tools_list_bytes,
             request_id=req_id,
-            min_entries=self._min_compact_entries,
-            min_item_sizes=self._min_compact_item_sizes,
-            min_suffix_sizes=self._min_compact_suffix_sizes,
-            max_single_tool_overhead=self._max_single_tool_overhead,
+            min_entries=min_entries,
+            min_item_sizes=min_item_sizes,
+            min_suffix_sizes=min_suffix_sizes,
+            max_single_tool_overhead=max_overhead,
         )
 
     def _start_server(self) -> _ThreadingHTTPServer:
@@ -1200,11 +1245,15 @@ class HermesMCPServer:
                         mcp_name=raw_name,
                         arguments=arguments,
                     )
-                    if owner._closed.is_set():
+                    with owner._lock:
+                        if owner._closed.is_set():
+                            registered = False
+                        else:
+                            owner._in_flight.add(call)
+                            registered = True
+                    if not registered:
                         call.abort("Hermes MCP server is closed.")
                     else:
-                        with owner._lock:
-                            owner._in_flight.add(call)
                         try:
                             owner._on_tool_call(call)
                             call.done_event.wait()
@@ -1247,10 +1296,13 @@ class HermesMCPServer:
             call.abort(reason)
 
     def close(self) -> None:
-        if self._closed.is_set():
-            return
-        self._closed.set()
-        self.abort_parked("Hermes MCP server closed.")
+        with self._lock:
+            if self._closed.is_set():
+                return
+            self._closed.set()
+            calls = tuple(self._in_flight)
+        for call in calls:
+            call.abort("Hermes MCP server closed.")
         with contextlib.suppress(Exception):
             self._server.shutdown()
         with contextlib.suppress(Exception):

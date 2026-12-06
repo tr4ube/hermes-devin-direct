@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import time
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any
 
 from providers import register_provider
@@ -131,6 +132,7 @@ PROVIDER_ID = "devin-direct"
 LOGIN_ARGS: tuple[str, ...] = ("auth", "login")
 CLI_TIMEOUT_SECONDS = 8.0
 CATALOG_TTL_SECONDS = 300.0
+CATALOG_FAILURE_TTL_SECONDS = 60.0
 
 _TEXT_MODEL_LINE = re.compile(r"^ {2}(\S+)(?: {2,}(.*\S))?\s*$")
 _TEXT_FAMILY_HEADER = re.compile(r"^\S.* \(([^\s()]+)\)\s*$")
@@ -286,6 +288,18 @@ class ModelCatalog:
     command: str
     fetched_at: float
     families: dict[str, ModelFamily]
+    failed: bool = False
+
+
+@dataclass(frozen=True)
+class _FallbackCostResult:
+    amount_usd: Decimal | None
+    status: str
+    source: str
+    label: str
+    fetched_at: Any = None
+    pricing_version: str | None = None
+    notes: tuple[str, ...] = ()
 
 
 def group_model_variants(rows: list[dict[str, str]]) -> dict[str, ModelFamily]:
@@ -352,6 +366,42 @@ class DevinDirectProfile(ProviderProfile):
     def create_client(self, **client_kwargs: Any) -> Any:
         return DevinDirectClient(**client_kwargs)
 
+    def get_model_context_length(self, model: str) -> int | None:
+        """Return a known context window for Devin CLI models so Hermes skips HTTP /models probes."""
+        name = (model or "").strip().lower()
+        if not name:
+            return None
+        primary = name.partition("-sidekick-")[0]
+        base = primary.rsplit("/", 1)[-1]
+        if base.endswith(("[1m]", "-1m")):
+            return 1_000_000
+        if base.startswith("gemini") or "gemini" in base:
+            return 1_000_000
+        if base.startswith(("claude", "sonnet", "opus", "haiku")):
+            return 200_000
+        if base.startswith("swe"):
+            return 256_000
+        return 256_000
+
+    def get_usage_cost(self, model: str, usage: Any) -> Any:
+        """Report Devin subscription usage as included ($0) without probing HTTP endpoints."""
+        try:
+            from agent.usage_pricing import CostResult
+        except ImportError:
+            CostResult = _FallbackCostResult  # type: ignore[assignment,misc]
+        return CostResult(
+            amount_usd=Decimal(0),
+            status="included",
+            source="none",
+            label="included",
+            pricing_version="included-route",
+            notes=("Devin subscription-included; no provider invoice for usage",),
+        )
+
+    def invalidate_catalog_cache(self) -> None:
+        """Drop in-process catalog memos (called by ``/model --refresh``)."""
+        self._catalog = None
+
     def build_api_kwargs_extras(
         self,
         *,
@@ -367,11 +417,28 @@ class DevinDirectProfile(ProviderProfile):
         extra = dict(base_extra)
         top = dict(base_top)
 
-        session_id = context.get("cache_scope_id") or context.get("session_id")
-        if isinstance(session_id, str) and session_id.strip():
-            top["hermes_session_id"] = session_id.strip()
+        # Prefer physical ``session_id`` over ``cache_scope_id`` because ``cache_scope_id``
+        # can be shared across forks or delegated sibling subagents.
+        raw_session_id = context.get("session_id")
+        raw_cache_scope = context.get("cache_scope_id")
+        session_id = (
+            raw_session_id.strip()
+            if isinstance(raw_session_id, str) and raw_session_id.strip()
+            else (
+                raw_cache_scope.strip()
+                if isinstance(raw_cache_scope, str) and raw_cache_scope.strip()
+                else ""
+            )
+        )
+        if session_id:
+            top["hermes_session_id"] = session_id
+        # Hermes' main chat_completions transport always passes ``session_id`` and
+        # ``cache_scope_id`` (even when None), whereas Hermes' auxiliary client passes
+        # ``supports_reasoning`` without either session key (or callers pass ``task``).
         if context.get("task") is not None or (
-            "session_id" in context and context.get("session_id") is None and context.get("cache_scope_id") is None
+            "supports_reasoning" in context
+            and "session_id" not in context
+            and "cache_scope_id" not in context
         ):
             top["hermes_auxiliary"] = True
 
@@ -380,12 +447,26 @@ class DevinDirectProfile(ProviderProfile):
         if _EFFORT_SUFFIX.search(model.partition("-sidekick-")[0]):
             return extra, top
 
+        config = reasoning_config or {}
+        effort = "none" if config.get("enabled") is False else config.get("effort")
+        if isinstance(effort, str):
+            effort = effort.strip() or None
+        # Do not block Turn 1 with a synchronous ``devin models list`` when no effort
+        # mapping is requested; Devin CLI resolves base aliases natively.
+        if not effort:
+            return extra, top
+
         command = resolve_command()
         catalog = self._catalog
+        ttl = (
+            CATALOG_FAILURE_TTL_SECONDS
+            if (catalog is not None and catalog.failed)
+            else CATALOG_TTL_SECONDS
+        )
         if (
             catalog is None
             or catalog.command != command
-            or time.monotonic() - catalog.fetched_at >= CATALOG_TTL_SECONDS
+            or time.monotonic() - catalog.fetched_at >= ttl
         ):
             self.discover_models()
             catalog = self._catalog
@@ -399,9 +480,7 @@ class DevinDirectProfile(ProviderProfile):
         if family is None:
             return extra, top
 
-        config = reasoning_config or {}
-        effort = "none" if config.get("enabled") is False else config.get("effort")
-        if effort and effort != "none" and effort not in family.variants:
+        if effort != "none" and effort not in family.variants:
             from agent.reasoning_effort import clamp_effort
 
             effort = clamp_effort(effort, tuple(family.variants))
@@ -430,27 +509,28 @@ class DevinDirectProfile(ProviderProfile):
         )
         return _status(available=True, logged_in=logged_in, detail=detail, login_command=login_command)
 
-    def _fetch_model_rows(self) -> list[dict[str, str]] | None:
-        completed = run_cli(("models", "list", "--format", "json"))
+    def _fetch_model_rows(self, *, timeout: float = CLI_TIMEOUT_SECONDS) -> list[dict[str, str]] | None:
+        completed = run_cli(("models", "list", "--format", "json"), timeout=timeout)
         if completed is None:
             return None
         if completed.returncode == 0:
             rows = parse_models_json(completed.stdout)
             if rows:
                 return rows
-        plain = run_cli(("models", "list"))
+        plain = run_cli(("models", "list"), timeout=timeout)
         if plain is None or plain.returncode != 0:
             return None
         return parse_models_text(plain.stdout) or None
 
     def discover_models(self, **kwargs: Any) -> list[dict[str, Any]] | None:
         command = resolve_command()
-        rows = self._fetch_model_rows()
+        timeout = kwargs.get("timeout", CLI_TIMEOUT_SECONDS)
+        rows = self._fetch_model_rows(timeout=timeout)
         if not rows:
-            self._catalog = ModelCatalog(command, time.monotonic(), {})
+            self._catalog = ModelCatalog(command, time.monotonic(), {}, failed=True)
             return None
         families = group_model_variants(rows)
-        self._catalog = ModelCatalog(command, time.monotonic(), families)
+        self._catalog = ModelCatalog(command, time.monotonic(), families, failed=False)
         return [
             {key: family.row[key] for key in ("id", "label", "note")}
             for family in families.values()
@@ -463,7 +543,7 @@ class DevinDirectProfile(ProviderProfile):
         base_url: str | None = None,
         timeout: float = CLI_TIMEOUT_SECONDS,
     ) -> list[str] | None:
-        rows = self.discover_models()
+        rows = self.discover_models(timeout=timeout)
         return [row["id"] for row in rows] if rows else None
 
 
@@ -499,5 +579,6 @@ devin_direct = DevinDirectProfile(
     fallback_models=("swe-2.1", "swe-2", "sonnet", "opus", "gpt", "gemini"),
 )
 devin_direct.supports_streaming = True
+devin_direct.unsupported_response_formats = ("json_schema", "json_object")
 
 register_provider(devin_direct)

@@ -111,17 +111,17 @@ def _append_stats_record(record: dict[str, Any]) -> None:
     try:
         path = os.path.expanduser(raw_path)
         if not path or path.endswith("/") or (os.altsep and path.endswith(os.altsep)):
-            logger.debug("Refusing %s path with empty path or trailing separator", STATS_ENV_VAR)
+            logger.warning("Refusing %s path with empty path or trailing separator", STATS_ENV_VAR)
             return
         sep_normalized = path.replace(os.altsep, "/") if os.altsep else path
         if os.sep != "/":
             sep_normalized = sep_normalized.replace(os.sep, "/")
         if any(part == ".." for part in sep_normalized.split("/")):
-            logger.debug("Refusing %s path containing '..' component", STATS_ENV_VAR)
+            logger.warning("Refusing %s path containing '..' component", STATS_ENV_VAR)
             return
         parent, basename = os.path.split(path)
         if not basename or basename in (".", ".."):
-            logger.debug("Refusing %s path with invalid basename", STATS_ENV_VAR)
+            logger.warning("Refusing %s path with invalid basename", STATS_ENV_VAR)
             return
         line = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         with _STATS_LOCK:
@@ -135,7 +135,7 @@ def _append_stats_record(record: dict[str, Any]) -> None:
                     while written < len(line):
                         n = os.write(fd, view[written:])
                         if n <= 0:
-                            logger.debug("Aborting %s write after non-positive write count %d", STATS_ENV_VAR, n)
+                            logger.warning("Aborting %s write after non-positive write count %d", STATS_ENV_VAR, n)
                             return
                         written += n
                 finally:
@@ -147,7 +147,7 @@ def _append_stats_record(record: dict[str, Any]) -> None:
             else:
                 cwd = os.getcwd()
                 if not cwd.startswith("/") or any(part == ".." for part in cwd.split("/")):
-                    logger.debug("Refusing %s: unable to resolve relative path safely", STATS_ENV_VAR)
+                    logger.warning("Refusing %s: unable to resolve relative path safely", STATS_ENV_VAR)
                     return
                 cwd_parts = [part for part in cwd.split("/") if part and part != "."]
                 rel_parts = [part for part in parent.split("/") if part and part != "."]
@@ -166,7 +166,7 @@ def _append_stats_record(record: dict[str, Any]) -> None:
                 cur_fd = os.open("/", root_flags)
                 for part in parent_parts:
                     if not _dir_fd_is_safe(cur_fd, euid):
-                        logger.debug("Refusing %s: unsafe parent directory ownership or permissions", STATS_ENV_VAR)
+                        logger.warning("Refusing %s: unsafe parent directory ownership or permissions", STATS_ENV_VAR)
                         return
                     try:
                         next_fd = os.open(part, step_flags, dir_fd=cur_fd)
@@ -184,7 +184,7 @@ def _append_stats_record(record: dict[str, Any]) -> None:
                         pass
 
                 if not _dir_fd_is_safe(cur_fd, euid):
-                    logger.debug("Refusing %s: unsafe parent directory ownership or permissions", STATS_ENV_VAR)
+                    logger.warning("Refusing %s: unsafe parent directory ownership or permissions", STATS_ENV_VAR)
                     return
 
                 file_flags = (
@@ -198,19 +198,19 @@ def _append_stats_record(record: dict[str, Any]) -> None:
                 fd = os.open(basename, file_flags, 0o600, dir_fd=cur_fd)
                 st = os.fstat(fd)
                 if not stat.S_ISREG(st.st_mode):
-                    logger.debug("Refusing %s: target is not a regular file", STATS_ENV_VAR)
+                    logger.warning("Refusing %s: target is not a regular file", STATS_ENV_VAR)
                     return
                 if st.st_nlink != 1:
-                    logger.debug("Refusing %s: target has st_nlink=%d (expected 1)", STATS_ENV_VAR, st.st_nlink)
+                    logger.warning("Refusing %s: target has st_nlink=%d (expected 1)", STATS_ENV_VAR, st.st_nlink)
                     return
                 if st.st_uid != euid:
-                    logger.debug("Refusing %s: target owner uid=%d != euid=%d", STATS_ENV_VAR, st.st_uid, euid)
+                    logger.warning("Refusing %s: target owner uid=%d != euid=%d", STATS_ENV_VAR, st.st_uid, euid)
                     return
 
                 os.fchmod(fd, 0o600)
                 st_after = os.fstat(fd)
                 if stat.S_IMODE(st_after.st_mode) != 0o600:
-                    logger.debug("Refusing %s: failed to enforce 0600 permissions", STATS_ENV_VAR)
+                    logger.warning("Refusing %s: failed to enforce 0600 permissions", STATS_ENV_VAR)
                     return
 
                 view = memoryview(line)
@@ -219,7 +219,7 @@ def _append_stats_record(record: dict[str, Any]) -> None:
                 while written < total:
                     n = os.write(fd, view[written:])
                     if n <= 0:
-                        logger.debug("Aborting %s write after non-positive write count %d", STATS_ENV_VAR, n)
+                        logger.warning("Aborting %s write after non-positive write count %d", STATS_ENV_VAR, n)
                         return
                     written += n
             finally:
@@ -233,8 +233,15 @@ def _append_stats_record(record: dict[str, Any]) -> None:
                         os.close(cur_fd)
                     except OSError:
                         pass
+    except OSError as exc:
+        logger.warning(
+            "Failed writing %s record (%s: errno=%s)",
+            STATS_ENV_VAR,
+            type(exc).__name__,
+            exc.errno,
+        )
     except Exception as exc:  # noqa: BLE001
-        logger.debug("Failed writing %s record: %s", STATS_ENV_VAR, exc)
+        logger.warning("Failed writing %s record (%s)", STATS_ENV_VAR, type(exc).__name__)
 
 
 class Object(SimpleNamespace):
@@ -382,12 +389,57 @@ def _render_text(content: Any) -> str:
     return str(content)
 
 
+def _parse_image_block(item: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract an ACP ``image`` block from an OpenAI ``image_url`` data URI or raw ``image`` dict."""
+    kind = item.get("type")
+    if kind == "image_url":
+        url = (item.get("image_url") or {}).get("url") if isinstance(item.get("image_url"), dict) else ""
+        if isinstance(url, str) and url.startswith("data:") and ";base64," in url:
+            mime, b64 = url[5:].split(";base64,", 1)
+            return {"type": "image", "data": b64, "mimeType": mime or "image/png"}
+        return None
+    if kind == "image":
+        data = item.get("data")
+        if isinstance(data, str) and data:
+            mime = str(item.get("mimeType") or item.get("mime_type") or "image/png")
+            return {"type": "image", "data": data, "mimeType": mime}
+        source = item.get("source")
+        if isinstance(source, dict) and source.get("type") == "base64":
+            b64 = source.get("data")
+            if isinstance(b64, str) and b64:
+                mime = str(source.get("media_type") or source.get("mimeType") or "image/png")
+                return {"type": "image", "data": b64, "mimeType": mime}
+    return None
+
+
+def _extract_image_blocks(content: Any) -> list[dict[str, Any]]:
+    """Return all ACP ``image`` blocks embedded in an OpenAI message content payload."""
+    if isinstance(content, dict):
+        img = _parse_image_block(content)
+        return [img] if img is not None else []
+    if isinstance(content, list):
+        images: list[dict[str, Any]] = []
+        for item in content:
+            if isinstance(item, dict):
+                img = _parse_image_block(item)
+                if img is not None:
+                    images.append(img)
+        return images
+    return []
+
+
 def _content_to_acp_blocks(content: Any) -> list[dict[str, Any]]:
     """Convert OpenAI user message content into ACP prompt content blocks (text + base64 image)."""
     if content is None:
         return []
     if isinstance(content, str):
         return [{"type": "text", "text": content}] if content else []
+    if isinstance(content, dict):
+        img = _parse_image_block(content)
+        if img is not None:
+            return [img]
+        text = _render_text(content)
+        return [{"type": "text", "text": text}] if text else []
     if isinstance(content, list):
         blocks: list[dict[str, Any]] = []
         for item in content:
@@ -395,6 +447,10 @@ def _content_to_acp_blocks(content: Any) -> list[dict[str, Any]]:
                 if item:
                     blocks.append({"type": "text", "text": item})
             elif isinstance(item, dict):
+                img = _parse_image_block(item)
+                if img is not None:
+                    blocks.append(img)
+                    continue
                 kind = item.get("type")
                 if kind == "text":
                     text = str(item.get("text") or "")
@@ -402,10 +458,7 @@ def _content_to_acp_blocks(content: Any) -> list[dict[str, Any]]:
                         blocks.append({"type": "text", "text": text})
                 elif kind == "image_url":
                     url = (item.get("image_url") or {}).get("url") if isinstance(item.get("image_url"), dict) else ""
-                    if isinstance(url, str) and url.startswith("data:") and ";base64," in url:
-                        mime, b64 = url[5:].split(";base64,", 1)
-                        blocks.append({"type": "image", "data": b64, "mimeType": mime or "image/png"})
-                    elif isinstance(url, str) and url:
+                    if isinstance(url, str) and url:
                         blocks.append({"type": "text", "text": f"[Remote image URL: {url}]"})
         return blocks
     text = _render_text(content)
@@ -418,26 +471,123 @@ def _tool_content_to_mcp_blocks(content: Any) -> list[dict[str, Any]]:
         return [{"type": "text", "text": ""}]
     if isinstance(content, str):
         return [{"type": "text", "text": content}]
+    if isinstance(content, dict):
+        img = _parse_image_block(content)
+        if img is not None:
+            return [img]
+        return [{"type": "text", "text": _render_text(content)}]
     if isinstance(content, list):
         blocks: list[dict[str, Any]] = []
         for item in content:
             if isinstance(item, str):
                 blocks.append({"type": "text", "text": item})
             elif isinstance(item, dict):
+                img = _parse_image_block(item)
+                if img is not None:
+                    blocks.append(img)
+                    continue
                 kind = item.get("type")
                 if kind == "text":
                     blocks.append({"type": "text", "text": str(item.get("text") or "")})
                 elif kind == "image_url":
                     url = (item.get("image_url") or {}).get("url") if isinstance(item.get("image_url"), dict) else ""
-                    if isinstance(url, str) and url.startswith("data:") and ";base64," in url:
-                        mime, b64 = url[5:].split(";base64,", 1)
-                        blocks.append({"type": "image", "data": b64, "mimeType": mime or "image/png"})
-                    else:
-                        blocks.append({"type": "text", "text": str(url)})
+                    blocks.append({"type": "text", "text": str(url)})
                 else:
                     blocks.append({"type": "text", "text": json.dumps(item, ensure_ascii=False)})
         return blocks or [{"type": "text", "text": ""}]
     return [{"type": "text", "text": _render_text(content)}]
+
+
+def _coalesce_text_blocks(blocks: list[dict[str, Any]], sep: str = "\n") -> list[dict[str, Any]]:
+    """Merge adjacent ``text`` blocks with ``sep`` while preserving ``image`` block positions."""
+    merged: list[dict[str, Any]] = []
+    for block in blocks:
+        if block.get("type") == "text":
+            text = str(block.get("text") or "")
+            if not text:
+                continue
+            if merged and merged[-1].get("type") == "text":
+                merged[-1] = {"type": "text", "text": f"{merged[-1]['text']}{sep}{text}"}
+            else:
+                merged.append({"type": "text", "text": text})
+        else:
+            merged.append(block)
+    return merged
+
+
+def _tool_content_to_replay_blocks(content: Any) -> list[dict[str, Any]]:
+    """Convert a ``role: tool`` message's content into ordered ACP text/image blocks for fresh replay."""
+    if content is None:
+        return []
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}] if content else []
+    if isinstance(content, dict):
+        img = _parse_image_block(content)
+        if img is not None:
+            return [img]
+        text = _render_text(content)
+        return [{"type": "text", "text": text}] if text else []
+    if isinstance(content, list):
+        blocks: list[dict[str, Any]] = []
+        for item in content:
+            if isinstance(item, str):
+                if item:
+                    blocks.append({"type": "text", "text": item})
+            elif isinstance(item, dict):
+                img = _parse_image_block(item)
+                if img is not None:
+                    blocks.append(img)
+                    continue
+                kind = item.get("type")
+                if kind == "text":
+                    text = str(item.get("text") or "")
+                    if text:
+                        blocks.append({"type": "text", "text": text})
+                elif kind == "image_url":
+                    url = (item.get("image_url") or {}).get("url") if isinstance(item.get("image_url"), dict) else ""
+                    if isinstance(url, str) and url:
+                        blocks.append({"type": "text", "text": f"[Image URL: {url}]"})
+                else:
+                    blocks.append({"type": "text", "text": json.dumps(item, ensure_ascii=False)})
+        return _coalesce_text_blocks(blocks, sep="\n")
+    text = _render_text(content)
+    return [{"type": "text", "text": text}] if text else []
+
+
+def _render_message_with_images(msg: dict[str, Any]) -> list[dict[str, Any]]:
+    """Render one history message into ordered ACP text/image blocks for fresh-session replay."""
+    role = str(msg.get("role") or "user").strip().lower()
+    if role == "user":
+        content_blocks = _coalesce_text_blocks(_content_to_acp_blocks(msg.get("content")), sep="\n")
+        if not content_blocks:
+            return []
+        if content_blocks[0].get("type") == "text":
+            return [{"type": "text", "text": f"User:\n{content_blocks[0]['text']}"}, *content_blocks[1:]]
+        return [{"type": "text", "text": "User:"}, *content_blocks]
+    if role == "assistant":
+        text = _render_text(msg.get("content"))
+        parts = [text] if text else []
+        for tc in msg.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+            parts.append(f"[Tool call {tc.get('id', '')}: {fn.get('name', '')}({fn.get('arguments', '{}')})]")
+        if parts:
+            return [{"type": "text", "text": "Assistant:\n" + "\n".join(parts)}]
+        return []
+    if role == "tool":
+        call_id = str(msg.get("tool_call_id") or "")
+        label = f"Tool result ({call_id}):"
+        content_blocks = _tool_content_to_replay_blocks(msg.get("content"))
+        if not content_blocks:
+            return [{"type": "text", "text": f"{label}\n"}]
+        if content_blocks[0].get("type") == "text":
+            return [{"type": "text", "text": f"{label}\n{content_blocks[0]['text']}"}, *content_blocks[1:]]
+        return [{"type": "text", "text": label}, *content_blocks]
+    text = _render_text(msg.get("content"))
+    if text:
+        return [{"type": "text", "text": f"{role.capitalize()}:\n{text}"}]
+    return []
 
 
 def _tool_bridge_instruction(
@@ -498,40 +648,49 @@ def build_fresh_prompt_blocks(
         return user_blocks or [{"type": "text", "text": ""}]
 
     # Multi-turn history replay (e.g., after compaction, edit, model switch, or crash).
-    transcript_lines: list[str] = []
-    trailing_images: list[dict[str, Any]] = []
-    for idx, msg in enumerate(raw_history):
-        role = str(msg.get("role") or "user").strip().lower()
-        text = _render_text(msg.get("content"))
-        if role == "user":
-            if text:
-                transcript_lines.append(f"User:\n{text}")
-            if idx == len(raw_history) - 1:
-                for block in _content_to_acp_blocks(msg.get("content")):
-                    if block.get("type") == "image":
-                        trailing_images.append(block)
-        elif role == "assistant":
-            parts = [text] if text else []
-            for tc in msg.get("tool_calls") or []:
-                if not isinstance(tc, dict):
-                    continue
-                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
-                parts.append(f"[Tool call {tc.get('id', '')}: {fn.get('name', '')}({fn.get('arguments', '{}')})]")
-            if parts:
-                transcript_lines.append("Assistant:\n" + "\n".join(parts))
-        elif role == "tool":
-            call_id = msg.get("tool_call_id") or ""
-            transcript_lines.append(f"Tool result ({call_id}):\n{text}")
+    # Preserve every ACP image block in all user and tool messages in exact order,
+    # keeping each image associated with its enclosing User / Tool result block.
+    history_blocks: list[dict[str, Any]] = []
+    for msg in raw_history:
+        msg_blocks = _render_message_with_images(msg)
+        if not msg_blocks:
+            continue
+        if history_blocks and history_blocks[-1].get("type") == "text" and msg_blocks[0].get("type") == "text":
+            history_blocks[-1] = {
+                "type": "text",
+                "text": f"{history_blocks[-1]['text']}\n\n{msg_blocks[0]['text']}",
+            }
+            history_blocks.extend(msg_blocks[1:])
         else:
-            if text:
-                transcript_lines.append(f"{role.capitalize()}:\n{text}")
+            history_blocks.extend(msg_blocks)
 
-    body_parts = list(header_parts)
-    if transcript_lines:
-        body_parts.append("<conversation_history>\n" + "\n\n".join(transcript_lines) + "\n</conversation_history>")
-    body_parts.append("Continue the conversation from the latest message above.")
-    blocks: list[dict[str, Any]] = [{"type": "text", "text": "\n\n".join(body_parts)}]
-    blocks.extend(trailing_images)
+    blocks: list[dict[str, Any]] = []
+    if header_parts:
+        blocks.append({"type": "text", "text": "\n\n".join(header_parts)})
+
+    if history_blocks:
+        if history_blocks[0].get("type") == "text":
+            first_hist = {"type": "text", "text": f"<conversation_history>\n{history_blocks[0]['text']}"}
+            wrapped_hist = [first_hist, *history_blocks[1:]]
+        else:
+            wrapped_hist = [{"type": "text", "text": "<conversation_history>"}, *history_blocks]
+
+        if wrapped_hist[-1].get("type") == "text":
+            wrapped_hist[-1] = {"type": "text", "text": f"{wrapped_hist[-1]['text']}\n</conversation_history>"}
+        else:
+            wrapped_hist.append({"type": "text", "text": "</conversation_history>"})
+
+        if blocks and blocks[-1].get("type") == "text" and wrapped_hist[0].get("type") == "text":
+            blocks[-1] = {"type": "text", "text": f"{blocks[-1]['text']}\n\n{wrapped_hist[0]['text']}"}
+            blocks.extend(wrapped_hist[1:])
+        else:
+            blocks.extend(wrapped_hist)
+
+    closing = "Continue the conversation from the latest message above."
+    if blocks and blocks[-1].get("type") == "text":
+        blocks[-1] = {"type": "text", "text": f"{blocks[-1]['text']}\n\n{closing}"}
+    else:
+        blocks.append({"type": "text", "text": closing})
     return blocks
 
 
@@ -563,20 +722,34 @@ def _materialize_request_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
     """Copy request kwargs and materialize one-shot ``tools``/``messages`` iterables once."""
     normalized = dict(kwargs)
     tools = normalized.get("tools")
-    if (
+    if isinstance(tools, list) or (
         tools is not None
-        and not isinstance(tools, (list, tuple, str, bytes, bytearray, dict))
+        and not isinstance(tools, (tuple, str, bytes, bytearray, dict))
         and isinstance(tools, Iterable)
     ):
         normalized["tools"] = list(tools)
     messages = normalized.get("messages")
-    if (
+    if isinstance(messages, list) or (
         messages is not None
-        and not isinstance(messages, (list, str, bytes, bytearray, dict))
+        and not isinstance(messages, (str, bytes, bytearray, dict))
         and isinstance(messages, Iterable)
     ):
         normalized["messages"] = list(messages)
     return normalized
+
+
+def _compute_tools_json_bytes(tools: Any) -> int:
+    """Compute UTF-8 serialized byte size of OpenAI ``tools`` payload (only called when stats are enabled)."""
+    try:
+        return len(
+            json.dumps(
+                tools if isinstance(tools, (list, tuple)) else [],
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        )
+    except Exception:  # noqa: BLE001
+        return 0
 
 
 def _extract_base_stats_metadata(kwargs: dict[str, Any]) -> tuple[list[str], int, int]:
@@ -589,17 +762,7 @@ def _extract_base_stats_metadata(kwargs: dict[str, Any]) -> tuple[list[str], int
     except Exception:  # noqa: BLE001
         tool_names = []
 
-    tools_json_bytes = 0
-    try:
-        tools_json_bytes = len(
-            json.dumps(
-                tools if isinstance(tools, (list, tuple)) else [],
-                ensure_ascii=False,
-                separators=(",", ":"),
-            ).encode("utf-8")
-        )
-    except Exception:  # noqa: BLE001
-        tools_json_bytes = 0
+    tools_json_bytes = _compute_tools_json_bytes(tools)
 
     system_prompt_chars = 0
     try:
@@ -639,36 +802,27 @@ class _ActiveRequest:
 
         self._stats_initialized = False
         self._stats_emitted = False
+        self._raw_tools: Any = None
+        self._raw_messages: Any = None
         self._tool_names: list[str] = []
-        self._tools_json_bytes: int = 0
         self._system_prompt_chars: int = 0
         self._mcp_instructions_bytes: int = 0
         self._native_calls_before: int = 0
         self._called_tools: list[str] = []
 
-    def init_stats_from_kwargs(self, kwargs: dict[str, Any]) -> None:
+    def set_request_inputs(self, *, tools: Any, messages: Any) -> None:
         with self.lock:
-            if self._stats_initialized:
-                return
-        tool_names, tools_json_bytes, system_prompt_chars = _extract_base_stats_metadata(kwargs)
-        with self.lock:
-            if self._stats_initialized:
-                return
-            self._tool_names = tool_names
-            self._tools_json_bytes = tools_json_bytes
-            self._system_prompt_chars = system_prompt_chars
-            self._stats_initialized = True
+            self._raw_tools = tools
+            self._raw_messages = messages
 
-    def set_stats_metadata(
+    def set_prepared_metadata(
         self,
         *,
         tool_names: list[str],
-        tools_json_bytes: int,
         system_prompt_chars: int,
     ) -> None:
         with self.lock:
             self._tool_names = list(tool_names)
-            self._tools_json_bytes = tools_json_bytes
             self._system_prompt_chars = system_prompt_chars
             self._stats_initialized = True
 
@@ -717,9 +871,13 @@ class _ActiveRequest:
             if self._stats_emitted:
                 return
             self._stats_emitted = True
+            stats_initialized = self._stats_initialized
             tool_names = list(self._tool_names)
-            tools_json_bytes = self._tools_json_bytes
             system_prompt_chars = self._system_prompt_chars
+            raw_tools = self._raw_tools
+            raw_messages = self._raw_messages
+            self._raw_tools = None
+            self._raw_messages = None
             mcp_instr_bytes = self._mcp_instructions_bytes
             native_calls_before = self._native_calls_before
             called_tools = list(self._called_tools)
@@ -727,6 +885,13 @@ class _ActiveRequest:
 
         if not os.getenv(STATS_ENV_VAR, "").strip():
             return
+
+        if stats_initialized:
+            tools_json_bytes = _compute_tools_json_bytes(raw_tools)
+        else:
+            tool_names, tools_json_bytes, system_prompt_chars = _extract_base_stats_metadata(
+                {"tools": raw_tools, "messages": raw_messages}
+            )
 
         initial_prompt_bytes = 0
         new_native: list[str] = []
@@ -846,6 +1011,23 @@ class AsyncStream:
         await self.aclose()
 
 
+def _finalize_client_sessions(
+    sessions_list: list[DevinSession],
+    lock: threading.Lock,
+    reaper_stop: threading.Event,
+) -> None:
+    """GC finalizer for abandoned ``DevinDirectClient`` instances (holds no ref to client)."""
+    reaper_stop.set()
+    with lock:
+        sessions = list(sessions_list)
+        sessions_list.clear()
+    for session in sessions:
+        with contextlib.suppress(Exception):
+            session.send_cancel_best_effort()
+        with contextlib.suppress(Exception):
+            session.close()
+
+
 class DevinDirectClient:
     """OpenAI chat-completions facade backed by persistent Devin ACP sessions."""
 
@@ -871,8 +1053,10 @@ class DevinDirectClient:
         self.base_url = base_url or "process://devin-direct"
         self._explicit_env = dict(env) if env is not None else None
         self._command = acp_command or command or self._resolve_command()
-        raw_args = acp_args if acp_args is not None else args
-        self._base_args = list(raw_args) if raw_args is not None else self._resolve_args()
+        raw_args = acp_args if (acp_args is not None and len(acp_args) > 0) else args
+        self._base_args = (
+            list(raw_args) if (raw_args is not None and len(raw_args) > 0) else self._resolve_args()
+        )
         self.timeout = _effective_timeout(timeout, DEFAULT_TIMEOUT_SECONDS)
         self.idle_timeout = self._resolve_idle_timeout(idle_timeout)
         self._max_sessions = max(1, int(max_sessions))
@@ -885,7 +1069,17 @@ class DevinDirectClient:
         self._reaper_thread: threading.Thread | None = None
         self.is_closed = False
 
-        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+        self._finalizer = weakref.finalize(
+            self,
+            _finalize_client_sessions,
+            self._sessions,
+            self._lock,
+            self._reaper_stop,
+        )
+
+    @property
+    def chat(self) -> SimpleNamespace:
+        return SimpleNamespace(completions=SimpleNamespace(create=self.create))
 
     @staticmethod
     def _resolve_command() -> str:
@@ -918,20 +1112,31 @@ class DevinDirectClient:
         if self._reaper_thread is not None and self._reaper_thread.is_alive():
             return
         self._reaper_stop.clear()
+        interval = max(0.05, min(self.idle_timeout / 2.0, 10.0))
         self._reaper_thread = threading.Thread(
             target=self._reap_loop,
+            args=(weakref.ref(self), self._reaper_stop, interval),
             daemon=True,
             name="devin-direct-idle-reaper",
         )
         self._reaper_thread.start()
 
-    def _reap_loop(self) -> None:
-        interval = max(0.05, min(self.idle_timeout / 2.0, 10.0))
-        while not self._reaper_stop.wait(interval):
-            self.reap_idle_sessions()
-            with self._lock:
-                if not self._sessions:
-                    return
+    @staticmethod
+    def _reap_loop(
+        client_ref: weakref.ref[DevinDirectClient],
+        reaper_stop: threading.Event,
+        interval: float,
+    ) -> None:
+        while not reaper_stop.wait(interval):
+            client = client_ref()
+            if client is None:
+                return
+            client.reap_idle_sessions()
+            with client._lock:
+                empty = not client._sessions
+            del client
+            if empty:
+                return
 
     def reap_idle_sessions(self) -> int:
         """Close and remove any idle session that has exceeded ``self.idle_timeout``."""
@@ -944,7 +1149,7 @@ class DevinDirectClient:
                     expired.append(session)
                 else:
                     kept.append(session)
-            self._sessions = kept
+            self._sessions[:] = kept
         for session in expired:
             session.close()
         return len(expired)
@@ -979,7 +1184,9 @@ class DevinDirectClient:
 
     def close(self) -> None:
         """Terminate every active and idle Devin session owned by this client."""
-        self.is_closed = True
+        with self._lock:
+            self.is_closed = True
+        self._closed.set()
         self._reaper_stop.set()
         self.cancel()
         with self._lock:
@@ -995,6 +1202,7 @@ class DevinDirectClient:
             self._sessions.clear()
         for session in sessions:
             session.close()
+        self._finalizer.detach()
 
     def create(self, **kwargs: Any) -> Any:
         try:
@@ -1011,8 +1219,8 @@ class DevinDirectClient:
         request = self._register_request()
         try:
             normalized = _materialize_request_kwargs(kwargs)
-            request.init_stats_from_kwargs(normalized)
-            result = await asyncio.to_thread(self._create, request, **normalized)
+            request.set_request_inputs(tools=normalized.get("tools"), messages=normalized.get("messages"))
+            result = await asyncio.to_thread(self._create_normalized, request, normalized)
             return AsyncStream(result) if normalized.get("stream") else result
         except asyncio.CancelledError:
             request.cancel()
@@ -1025,6 +1233,8 @@ class DevinDirectClient:
     def _register_request(self) -> _ActiveRequest:
         request = _ActiveRequest(self)
         with self._lock:
+            if self.is_closed:
+                raise DevinProcessError("Devin client is closed.", status_code=502)
             self._requests.add(request)
         return request
 
@@ -1032,7 +1242,14 @@ class DevinDirectClient:
         request = request or self._register_request()
         try:
             normalized = _materialize_request_kwargs(kwargs)
-            request.init_stats_from_kwargs(normalized)
+            request.set_request_inputs(tools=normalized.get("tools"), messages=normalized.get("messages"))
+        except BaseException:
+            request.finalize()
+            raise
+        return self._create_normalized(request, normalized)
+
+    def _create_normalized(self, request: _ActiveRequest, normalized: dict[str, Any]) -> Any:
+        try:
             stream = Stream(self._run_request(request, normalized), request)
         except BaseException:
             request.finalize()
@@ -1049,6 +1266,21 @@ class DevinDirectClient:
             return final_response
         finally:
             stream.close()
+
+    def _spawn_session(self, **kwargs: Any) -> DevinSession:
+        """Instantiate ``DevinSession``, forwarding ``cancel_event`` when supported."""
+        cancel_event = kwargs.pop("cancel_event", None)
+        if cancel_event is not None:
+            try:
+                sig = inspect.signature(DevinSession)
+                accepts_cancel = "cancel_event" in sig.parameters or any(
+                    param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_cancel = False
+            if accepts_cancel:
+                kwargs["cancel_event"] = cancel_event
+        return DevinSession(**kwargs)
 
     def _acquire_session(
         self,
@@ -1067,13 +1299,25 @@ class DevinDirectClient:
     ) -> tuple[DevinSession, str, list[tuple[Any, ...]], list[dict[str, Any]]]:
         """Match a persistent session by ``hermes_session_id`` and history prefix, or spawn a fresh one.
 
-        Requests without ``hermes_session_id`` (or marked ``hermes_auxiliary``) are ephemeral:
-        they never reuse or evict existing sessions and are closed immediately upon completion.
+        Requests marked ``hermes_auxiliary`` are ephemeral: they never reuse or evict existing
+        sessions and are closed immediately upon completion.
+
+        Non-auxiliary requests persist within this client whether or not ``hermes_session_id`` is
+        supplied:
+        - When ``hermes_session_id`` is a string, matching and divergence eviction stay strictly
+          scoped to that exact ``hermes_session_id``.
+        - When ``hermes_session_id`` is ``None`` (e.g. callers/routes that rely on one client per
+          conversation), matching only considers persistent ``hermes_session_id is None`` sessions
+          with an exact ``(model, system_prompt, tools_signature)`` + strict ``synced_history``
+          prefix match. Unmatched ``None`` sessions are never evicted on divergence (preserving
+          concurrent parked conversations on a shared client) and are instead bounded by
+          ``max_sessions`` (evicting ONLY idle non-parked sessions; overflow requests run as
+          bounded ephemeral sessions rather than killing parked conversations) and ``idle_timeout``.
         """
         if ephemeral:
-            if request.cancelled.is_set():
+            if self.is_closed or request.cancelled.is_set():
                 raise DevinCancelledError("Devin request cancelled.", status_code=499)
-            new_session = DevinSession(
+            new_session = self._spawn_session(
                 command=self._command,
                 base_args=self._base_args,
                 model=model,
@@ -1082,14 +1326,25 @@ class DevinDirectClient:
                 mcp_to_hermes=mcp_to_hermes,
                 tools_signature=tools_signature,
                 hermes_session_id=None,
+                ephemeral=True,
                 explicit_env=self._explicit_env,
                 startup_timeout=min(timeout, 60.0),
+                cancel_event=request.cancelled,
             )
             new_session.in_use = True
             new_session.last_used = time.monotonic()
             with self._lock:
-                self._sessions.append(new_session)
+                if self.is_closed or request.cancelled.is_set():
+                    aborted = True
+                else:
+                    aborted = False
+                    self._sessions.append(new_session)
+            if aborted:
+                new_session.close()
+                raise DevinCancelledError("Devin request cancelled.", status_code=499)
             request.attach(new_session)
+            if request.cancelled.is_set():
+                raise DevinCancelledError("Devin request cancelled.", status_code=499)
             return new_session, "fresh", canonical_history, raw_history
 
         evicted: list[DevinSession] = []
@@ -1097,6 +1352,8 @@ class DevinDirectClient:
         mode = "fresh"
         delta_canon: list[tuple[Any, ...]] = canonical_history
         delta_raw: list[dict[str, Any]] = raw_history
+        spawn_ephemeral = False
+        aborted_early = False
 
         with self._lock:
             # Drop any dead sessions first.
@@ -1106,77 +1363,94 @@ class DevinDirectClient:
                     alive_sessions.append(s)
                 else:
                     evicted.append(s)
-            self._sessions = alive_sessions
+            self._sessions[:] = alive_sessions
 
-            best_len = -1
-            for s in self._sessions:
-                if s.in_use:
-                    continue
-                if s.hermes_session_id != hermes_session_id:
-                    continue
-                if s.model != model or s.system_prompt != system_prompt or s.tools_signature != tools_signature:
-                    continue
-                synced_len = len(s.synced_history)
-                if synced_len == 0 or len(canonical_history) <= synced_len:
-                    continue
-                if canonical_history[:synced_len] != s.synced_history:
-                    continue
-                cand_delta = canonical_history[synced_len:]
-                if s.is_parked:
-                    # Parked turn continuation: tail must be tool results covering every parked call.
-                    if not all(item[0] == "tool" for item in cand_delta):
-                        continue
-                    supplied_ids = {item[1] for item in cand_delta}
-                    if not s.parked_call_ids.issubset(supplied_ids):
-                        continue
-                    cand_mode = "parked"
-                else:
-                    # Idle session continuation: tail must be new user message(s).
-                    if not all(item[0] == "user" for item in cand_delta):
-                        continue
-                    cand_mode = "continue"
-                if synced_len > best_len or (
-                    synced_len == best_len and matched is not None and s.last_used > matched.last_used
-                ):
-                    best_len = synced_len
-                    matched = s
-                    mode = cand_mode
-                    delta_canon = cand_delta
-                    delta_raw = raw_history[synced_len:]
-
-            if matched is not None:
-                matched.in_use = True
-                matched.last_used = time.monotonic()
+            if self.is_closed or request.cancelled.is_set():
+                aborted_early = True
             else:
-                # Reclaim stale diverged sessions ONLY for this exact hermes_session_id.
-                remaining: list[DevinSession] = []
+                best_len = -1
                 for s in self._sessions:
-                    if not s.in_use and s.hermes_session_id == hermes_session_id:
-                        evicted.append(s)
+                    if s.in_use or s.ephemeral:
+                        continue
+                    if s.hermes_session_id != hermes_session_id:
+                        continue
+                    if s.model != model or s.system_prompt != system_prompt or s.tools_signature != tools_signature:
+                        continue
+                    synced_len = len(s.synced_history)
+                    if synced_len == 0 or len(canonical_history) <= synced_len:
+                        continue
+                    if canonical_history[:synced_len] != s.synced_history:
+                        continue
+                    cand_delta = canonical_history[synced_len:]
+                    if s.is_parked:
+                        # Parked turn continuation: tail must be tool results matching the exact advertised batch.
+                        if not all(item[0] == "tool" for item in cand_delta):
+                            continue
+                        expected_ids = set(getattr(s, "advertised_call_ids", s.parked_call_ids))
+                        supplied_ids = {item[1] for item in cand_delta}
+                        if not expected_ids or len(cand_delta) != len(expected_ids) or supplied_ids != expected_ids:
+                            continue
+                        cand_mode = "parked"
                     else:
-                        remaining.append(s)
-                # Enforce max_sessions across persistent sessions, preferring non-parked oldest first.
-                while sum(1 for s in remaining if s.hermes_session_id is not None) >= self._max_sessions:
-                    idle_candidates = [s for s in remaining if not s.in_use and s.hermes_session_id is not None]
-                    if not idle_candidates:
-                        break
-                    non_parked = [s for s in idle_candidates if not s.is_parked]
-                    oldest = min(non_parked or idle_candidates, key=lambda s: s.last_used)
-                    remaining.remove(oldest)
-                    evicted.append(oldest)
-                self._sessions = remaining
+                        # Idle session continuation: tail must be new user message(s).
+                        if not all(item[0] == "user" for item in cand_delta):
+                            continue
+                        cand_mode = "continue"
+                    if synced_len > best_len or (
+                        synced_len == best_len and matched is not None and s.last_used > matched.last_used
+                    ):
+                        best_len = synced_len
+                        matched = s
+                        mode = cand_mode
+                        delta_canon = cand_delta
+                        delta_raw = raw_history[synced_len:]
+
+                if matched is not None:
+                    matched.in_use = True
+                    matched.last_used = time.monotonic()
+                else:
+                    if hermes_session_id is not None:
+                        # Reclaim stale diverged sessions ONLY for this exact non-None hermes_session_id.
+                        remaining: list[DevinSession] = []
+                        for s in self._sessions:
+                            if not s.in_use and not s.ephemeral and s.hermes_session_id == hermes_session_id:
+                                evicted.append(s)
+                            else:
+                                remaining.append(s)
+                    else:
+                        # Never blindly evict unmatched id-less sessions on divergence: another concurrent
+                        # conversation on the same client may be parked waiting for a tool result.
+                        remaining = list(self._sessions)
+                    # Enforce max_sessions across all persistent sessions by evicting ONLY idle
+                    # non-parked sessions; never evict a parked tool-waiting conversation.
+                    while sum(1 for s in remaining if not s.ephemeral) >= self._max_sessions:
+                        non_parked = [
+                            s for s in remaining if not s.in_use and not s.ephemeral and not s.is_parked
+                        ]
+                        if not non_parked:
+                            break
+                        oldest = min(non_parked, key=lambda s: s.last_used)
+                        remaining.remove(oldest)
+                        evicted.append(oldest)
+                    spawn_ephemeral = sum(1 for s in remaining if not s.ephemeral) >= self._max_sessions
+                    self._sessions[:] = remaining
 
         for stale in evicted:
             stale.close()
 
-        if matched is not None:
-            request.attach(matched)
-            return matched, mode, delta_canon, delta_raw
-
-        if request.cancelled.is_set():
+        if aborted_early:
             raise DevinCancelledError("Devin request cancelled.", status_code=499)
 
-        new_session = DevinSession(
+        if matched is not None:
+            request.attach(matched)
+            if request.cancelled.is_set():
+                raise DevinCancelledError("Devin request cancelled.", status_code=499)
+            return matched, mode, delta_canon, delta_raw
+
+        if self.is_closed or request.cancelled.is_set():
+            raise DevinCancelledError("Devin request cancelled.", status_code=499)
+
+        new_session = self._spawn_session(
             command=self._command,
             base_args=self._base_args,
             model=model,
@@ -1184,16 +1458,33 @@ class DevinDirectClient:
             tools_manifest=tools_manifest,
             mcp_to_hermes=mcp_to_hermes,
             tools_signature=tools_signature,
-            hermes_session_id=hermes_session_id,
+            hermes_session_id=None if spawn_ephemeral else hermes_session_id,
+            ephemeral=spawn_ephemeral,
             explicit_env=self._explicit_env,
             startup_timeout=min(timeout, 60.0),
+            cancel_event=request.cancelled,
         )
         new_session.in_use = True
         new_session.last_used = time.monotonic()
         with self._lock:
-            self._sessions.append(new_session)
-            self._ensure_reaper()
+            if self.is_closed or request.cancelled.is_set():
+                aborted = True
+            else:
+                aborted = False
+                if (
+                    not new_session.ephemeral
+                    and sum(1 for s in self._sessions if not s.ephemeral) >= self._max_sessions
+                ):
+                    new_session.ephemeral = True
+                self._sessions.append(new_session)
+                if not new_session.ephemeral:
+                    self._ensure_reaper()
+        if aborted:
+            new_session.close()
+            raise DevinCancelledError("Devin request cancelled.", status_code=499)
         request.attach(new_session)
+        if request.cancelled.is_set():
+            raise DevinCancelledError("Devin request cancelled.", status_code=499)
         return new_session, "fresh", canonical_history, raw_history
 
     def _chunk(
@@ -1230,25 +1521,13 @@ class DevinDirectClient:
                 hermes_session_id = hermes_session_id.strip()
             request.hermes_session_id = hermes_session_id
             hermes_auxiliary = bool(kwargs.get("hermes_auxiliary", False))
-            ephemeral = hermes_session_id is None or hermes_auxiliary
+            ephemeral = hermes_auxiliary
 
             system_prompt, canonical_history, raw_history = extract_system_and_history(messages)
             manifest, _hermes_to_mcp, mcp_to_hermes, tools_signature = build_tool_manifest(tools)
             tool_names = [mcp_to_hermes.get(item["name"], item["name"]) for item in manifest]
-            try:
-                tools_json_bytes = len(
-                    json.dumps(
-                        tools if isinstance(tools, (list, tuple)) else [],
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                    ).encode("utf-8")
-                )
-            except (TypeError, ValueError):
-                tools_json_bytes = 0
-
-            request.set_stats_metadata(
+            request.set_prepared_metadata(
                 tool_names=tool_names,
-                tools_json_bytes=tools_json_bytes,
                 system_prompt_chars=len(system_prompt),
             )
 
@@ -1386,7 +1665,7 @@ class DevinDirectClient:
                         chunk_id=chunk_id,
                     )
                     final_chunk._response = response
-                    keep_session = not ephemeral
+                    keep_session = not (ephemeral or session.ephemeral)
                     request.mark_completed(keep_session=keep_session)
                     request.emit_stats()
                     yield final_chunk
@@ -1438,7 +1717,7 @@ class DevinDirectClient:
                         chunk_id=chunk_id,
                     )
                     final_chunk._response = response
-                    keep_session = not ephemeral
+                    keep_session = not (ephemeral or session.ephemeral)
                     request.mark_completed(keep_session=keep_session)
                     request.emit_stats()
                     yield final_chunk

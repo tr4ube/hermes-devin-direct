@@ -413,7 +413,7 @@ def test_missing_mcp_handshake_times_out_without_prompt_and_cleans_up_process(
         )
     elapsed = time.monotonic() - t0
 
-    assert exc_info.value.status_code == 504
+    assert exc_info.value.status_code == 408
     assert "handshake" in str(exc_info.value).lower()
     assert elapsed < 3.0
 

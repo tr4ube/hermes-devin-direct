@@ -25,12 +25,13 @@ Four layers prevent Devin from running its own tools or loading user/project ins
 
 ### 3. Conversation Identification & Incremental Replay
 - Each `create()` splits leading `system`/`developer` messages (`system_prompt`) from canonicalized conversation history (`[(role, content, ...)]`) and hashes the tool manifest (`tools_signature`).
-- A live idle session in the client's pool is reused when:
-  - `model`, `system_prompt`, `tools_signature`, and (when supplied by Hermes' `build_api_kwargs_extras`) `hermes_session_id` match;
+- A live idle persistent session in the client's pool is reused when:
+  - `model`, `system_prompt`, `tools_signature`, and `hermes_session_id` match (both explicit `str` IDs and `None` persist within their own `DevinDirectClient`, matching only sessions with the same `hermes_session_id`);
   - `session.synced_history` is a strict prefix of the incoming `history`;
   - If parked, the new tail consists of `role: "tool"` messages covering all parked `tool_call_id`s (resuming the parked turn);
   - If idle (not parked), the new tail consists purely of new `role: "user"` message(s) (sent alone via `session/prompt`, without resending `system_prompt` or prior turns).
-- Whenever the prefix does not match (compaction, history edit, model/system-prompt/tool change, or crashed process), a fresh session is created with the full current history and any stale session for the same `hermes_session_id` (or abandoned parked call) is closed.
+- Whenever the prefix does not match (compaction, history edit, model/system-prompt/tool change, or crashed process), a fresh session is created with the full current history. When `hermes_session_id` is explicitly set, any stale idle session for that exact ID is closed immediately; when `hermes_session_id` is `None`, unmatched sessions are kept safe for concurrent conversations and bounded by `max_sessions` (evicting oldest idle non-parked sessions first) and `idle_timeout`.
+- Requests flagged `hermes_auxiliary=True` (including Hermes' auxiliary client path) remain strictly ephemeral: they never reuse or evict existing sessions and close their process immediately on completion.
 - Two concurrent conversations (even with identical first messages) never mix because in-use sessions cannot be claimed by another caller and prefix matching compares the full synced history (plus `hermes_session_id` when present).
 
 ### 4. Lifecycle, Cancellation & Errors

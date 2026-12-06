@@ -36,7 +36,12 @@ try:
         HermesMCPServer,
         ParkedToolCall,
     )
-    from .process_tree import kill_process_tree, own_process_group, unreaped
+    from .process_tree import (
+        is_process_alive,
+        kill_process_tree,
+        own_process_group,
+        peek_returncode,
+    )
 except ImportError:
     from errors import (
         DevinAuthError,
@@ -54,7 +59,12 @@ except ImportError:
         HermesMCPServer,
         ParkedToolCall,
     )
-    from process_tree import kill_process_tree, own_process_group, unreaped
+    from process_tree import (
+        is_process_alive,
+        kill_process_tree,
+        own_process_group,
+        peek_returncode,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -391,9 +401,11 @@ class DevinSession:
         mcp_to_hermes: dict[str, str],
         tools_signature: str,
         hermes_session_id: str | None = None,
+        ephemeral: bool = False,
         explicit_env: dict[str, str] | None = None,
         startup_timeout: float = 30.0,
         placeholder_model: str = "devin-direct",
+        cancel_event: threading.Event | None = None,
     ) -> None:
         self.command = command
         self.base_args = list(base_args)
@@ -403,6 +415,7 @@ class DevinSession:
         self.mcp_to_hermes = dict(mcp_to_hermes)
         self.tools_signature = tools_signature
         self.hermes_session_id = hermes_session_id
+        self.ephemeral = bool(ephemeral)
         self.placeholder_model = placeholder_model
 
         self.synced_history: list[tuple[Any, ...]] = []
@@ -415,6 +428,7 @@ class DevinSession:
         self.denied_permissions: list[dict[str, Any]] = []
         self.startup_timings: dict[str, float] = {}
 
+        self._cancel_event = cancel_event
         self._closed = threading.Event()
         self._stdin_lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -423,6 +437,7 @@ class DevinSession:
         self._turn_events: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._in_flight_prompt_id: int | None = None
         self._parked_calls: dict[str, ParkedToolCall] = {}
+        self._advertised_call_ids: frozenset[str] = frozenset()
         self._stderr_tail: deque[str] = deque(maxlen=40)
 
         self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
@@ -451,24 +466,35 @@ class DevinSession:
             return bool(self._parked_calls)
 
     @property
-    def parked_call_ids(self) -> set[str]:
+    def advertised_call_ids(self) -> frozenset[str]:
         with self._state_lock:
-            return set(self._parked_calls)
+            if not self._parked_calls:
+                return frozenset()
+            return self._advertised_call_ids
+
+    @property
+    def parked_call_ids(self) -> frozenset[str]:
+        with self._state_lock:
+            if self._advertised_call_ids:
+                return self._advertised_call_ids
+            return frozenset(self._parked_calls)
+
+    def _is_cancelled(self) -> bool:
+        return self._cancel_event is not None and self._cancel_event.is_set()
 
     def alive(self) -> bool:
-        return (
-            not self._closed.is_set()
-            and self.process is not None
-            and self.process.poll() is None
-        )
+        return not self._closed.is_set() and is_process_alive(self.process)
 
     def _start(self, *, explicit_env: dict[str, str] | None, startup_timeout: float) -> None:
+        if self._is_cancelled():
+            raise DevinCancelledError("Devin startup cancelled.", status_code=499)
+
         resolved = shutil.which(self.command)
         if not resolved:
             raise DevinCLIMissingError(
                 f"Devin CLI '{self.command}' was not found. "
                 "Install it from https://cli.devin.ai/install.sh or set HERMES_DEVIN_DIRECT_COMMAND/DEVIN_CLI_PATH.",
-                status_code=503,
+                status_code=424,
             )
 
         env = _sanitized_base_env(explicit_env)
@@ -525,6 +551,8 @@ class DevinSession:
         )
 
         t_start = time.monotonic()
+        if self._is_cancelled():
+            raise DevinCancelledError("Devin startup cancelled.", status_code=499)
         t_popen = time.monotonic()
         try:
             self.process = subprocess.Popen(
@@ -544,7 +572,7 @@ class DevinSession:
             raise DevinCLIMissingError(
                 f"Devin CLI '{self.command}' could not be started. "
                 "Install it from https://cli.devin.ai/install.sh or set HERMES_DEVIN_DIRECT_COMMAND/DEVIN_CLI_PATH.",
-                status_code=503,
+                status_code=424,
             ) from exc
         popen_seconds = time.monotonic() - t_popen
 
@@ -591,6 +619,8 @@ class DevinSession:
         if self.mcp_server is not None:
             t_wait = time.monotonic()
             while not self.mcp_server.wait_for_handshake(timeout=0.0):
+                if self._is_cancelled():
+                    raise DevinCancelledError("Devin startup cancelled.", status_code=499)
                 if self._closed.is_set():
                     raise DevinCancelledError(
                         "Devin request cancelled while waiting for Hermes MCP server handshake.",
@@ -599,7 +629,7 @@ class DevinSession:
                 if not self.alive():
                     if self._stderr_thread is not None:
                         self._stderr_thread.join(timeout=0.5)
-                    rc = self.process.returncode if self.process is not None else None
+                    rc = peek_returncode(self.process)
                     snippet = self._stderr_snippet()
                     raise DevinProcessError(
                         f"Hermes MCP server handshake failed because Devin exited early (exit={rc}){snippet}.",
@@ -609,12 +639,15 @@ class DevinSession:
                 if remaining <= 0:
                     raise DevinTimeoutError(
                         f"Hermes MCP server handshake did not complete within startup timeout ({startup_timeout:g}s).",
-                        status_code=504,
+                        status_code=408,
                     )
                 step = min(0.05, remaining)
                 if self.mcp_server.wait_for_handshake(timeout=step):
                     break
             mcp_wait_seconds = time.monotonic() - t_wait
+
+        if self._is_cancelled():
+            raise DevinCancelledError("Devin startup cancelled.", status_code=499)
 
         self.startup_timings = {
             "popen_seconds": round(popen_seconds, 4),
@@ -656,7 +689,14 @@ class DevinSession:
 
     def _on_mcp_tool_call(self, call: ParkedToolCall) -> None:
         with self._state_lock:
-            self._parked_calls[call.call_id] = call
+            if self._closed.is_set():
+                closed = True
+            else:
+                closed = False
+                self._parked_calls[call.call_id] = call
+        if closed:
+            call.abort("Devin session closed.")
+            return
         self._turn_events.put(("tool_call", call))
 
     def _write_json(self, payload: dict[str, Any]) -> None:
@@ -711,11 +751,6 @@ class DevinSession:
         except Exception:
             logger.debug("Devin stdout pump stopped", exc_info=True)
         finally:
-            if os.name != "nt" and hasattr(os, "waitid") and unreaped(proc, block=False):
-                # Do not kill if still exiting normally; wait briefly.
-                pass
-            with contextlib.suppress(OSError, subprocess.SubprocessError):
-                proc.wait(timeout=1.0)
             with self._state_lock:
                 waiters = list(self._rpc_waiters.values())
                 self._rpc_waiters.clear()
@@ -793,6 +828,10 @@ class DevinSession:
             self._write_json(response)
 
     def _rpc_sync(self, method: str, params: dict[str, Any], *, deadline: float) -> Any:
+        if self._is_cancelled():
+            raise DevinCancelledError("Devin startup cancelled.", status_code=499)
+        if self._closed.is_set():
+            raise DevinCancelledError("Devin request cancelled.", status_code=499)
         req_id = next(self._req_ids)
         waiter: queue.Queue[dict[str, Any]] = queue.Queue()
         with self._state_lock:
@@ -805,18 +844,26 @@ class DevinSession:
             raise
 
         while True:
+            if self._is_cancelled():
+                with self._state_lock:
+                    self._rpc_waiters.pop(req_id, None)
+                raise DevinCancelledError("Devin startup cancelled.", status_code=499)
+            if self._closed.is_set():
+                with self._state_lock:
+                    self._rpc_waiters.pop(req_id, None)
+                raise DevinCancelledError("Devin request cancelled.", status_code=499)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 with self._state_lock:
                     self._rpc_waiters.pop(req_id, None)
-                raise DevinTimeoutError(f"Timed out waiting for Devin ACP {method}.", status_code=504)
+                raise DevinTimeoutError(f"Timed out waiting for Devin ACP {method}.", status_code=408)
             try:
-                msg = waiter.get(timeout=min(remaining, 0.2))
+                msg = waiter.get(timeout=min(remaining, 0.05))
             except queue.Empty:
-                if self._closed.is_set():
-                    raise DevinCancelledError("Devin request cancelled.", status_code=499)
                 continue
             if msg.get("_eof"):
+                if self._is_cancelled():
+                    raise DevinCancelledError("Devin startup cancelled.", status_code=499)
                 raise self._eof_error(method)
             if "error" in msg:
                 raise _classify_acp_error(method, msg.get("error"), command=self.command)
@@ -832,7 +879,7 @@ class DevinSession:
                 f"Devin CLI is not authenticated{snippet}. Run `{self.command} auth login` and retry.",
                 status_code=401,
             )
-        rc = self.process.returncode if self.process is not None else None
+        rc = peek_returncode(self.process)
         return DevinProcessError(
             f"Devin ACP process exited unexpectedly during {context} (exit={rc}){snippet}.",
             status_code=502,
@@ -849,6 +896,7 @@ class DevinSession:
         req_id = next(self._req_ids)
         with self._state_lock:
             self._in_flight_prompt_id = req_id
+            self._advertised_call_ids = frozenset()
         self.turn_count += 1
         self._write_json(
             {
@@ -860,13 +908,26 @@ class DevinSession:
         )
 
     def deliver_tool_results(self, results: dict[str, tuple[list[dict[str, Any]], bool]]) -> None:
-        """Unpark one or more parked MCP ``tools/call`` handlers with Hermes' results."""
+        """Unpark the advertised batch of parked MCP ``tools/call`` handlers with Hermes' results."""
         to_resolve: list[tuple[ParkedToolCall, list[dict[str, Any]], bool]] = []
         with self._state_lock:
-            for call_id, (content, is_error) in results.items():
-                parked = self._parked_calls.pop(call_id, None)
-                if parked is not None:
-                    to_resolve.append((parked, content, is_error))
+            allowed_ids = self._advertised_call_ids
+            if allowed_ids:
+                for call_id in allowed_ids:
+                    if call_id not in results:
+                        continue
+                    parked = self._parked_calls.pop(call_id, None)
+                    if parked is not None:
+                        content, is_error = results[call_id]
+                        to_resolve.append((parked, content, is_error))
+                self._advertised_call_ids = frozenset(
+                    cid for cid in allowed_ids if cid in self._parked_calls
+                )
+            else:
+                for call_id, (content, is_error) in results.items():
+                    parked = self._parked_calls.pop(call_id, None)
+                    if parked is not None:
+                        to_resolve.append((parked, content, is_error))
         for parked, content, is_error in to_resolve:
             parked.resolve(content, is_error=is_error)
 
@@ -877,7 +938,7 @@ class DevinSession:
                 raise DevinCancelledError("Devin request cancelled.", status_code=499)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise DevinTimeoutError("Timed out waiting for Devin response.", status_code=504)
+                raise DevinTimeoutError("Timed out waiting for Devin response.", status_code=408)
             try:
                 return self._turn_events.get(timeout=min(remaining, 0.1))
             except queue.Empty:
@@ -919,6 +980,9 @@ class DevinSession:
                 break
         for item in requeue:
             self._turn_events.put(item)
+        with self._state_lock:
+            if not self._closed.is_set():
+                self._advertised_call_ids = frozenset(c.call_id for c in batch)
         return batch, updates
 
     def clear_in_flight(self) -> None:
@@ -944,6 +1008,7 @@ class DevinSession:
             self._closed.set()
             parked = list(self._parked_calls.values())
             self._parked_calls.clear()
+            self._advertised_call_ids = frozenset()
             self._in_flight_prompt_id = None
             waiters = list(self._rpc_waiters.values())
             self._rpc_waiters.clear()
@@ -961,8 +1026,6 @@ class DevinSession:
         proc = self.process
         if proc is not None:
             kill_process_tree(proc)
-            with contextlib.suppress(OSError, subprocess.SubprocessError):
-                proc.wait(timeout=3.0)
             for pipe in (proc.stdin, proc.stdout, proc.stderr):
                 if pipe is not None and not pipe.closed:
                     with contextlib.suppress(OSError):

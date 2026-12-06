@@ -59,13 +59,24 @@ if script_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-.}")" 2>/dev/null && pwd)"; th
   :
 fi
 staging=""
+backup_dir=""
+backup_target=""
+backup_entry=""
 
 cleanup() {
+  if [[ -n "$backup_entry" && ( -e "$backup_entry" || -L "$backup_entry" ) && -n "$backup_target" && ! -e "$backup_target" && ! -L "$backup_target" ]]; then
+    mv "$backup_entry" "$backup_target" 2>/dev/null || true
+  fi
+  if [[ -n "$backup_dir" && -d "$backup_dir" ]]; then
+    rm -rf -- "$backup_dir"
+  fi
   if [[ -n "$staging" && -d "$staging" ]]; then
     rm -rf -- "$staging"
   fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 fail() {
   printf 'hermes-devin: %s\n' "$1" >&2
@@ -147,9 +158,32 @@ install_one() {
     done
   fi
 
-  rm -rf -- "$plugin_target"
-  mv "$staging" "$plugin_target"
+  if [[ -e "$plugin_target" || -L "$plugin_target" ]]; then
+    backup_dir="$(mktemp -d "$plugin_parent/.${target_name}.bak.XXXXXX")"
+    backup_target="$plugin_target"
+    backup_entry="$backup_dir/$target_name"
+    mv "$plugin_target" "$backup_entry"
+  fi
+
+  if ! mv "$staging" "$plugin_target"; then
+    if [[ -n "$backup_entry" && ( -e "$backup_entry" || -L "$backup_entry" ) && ! -e "$plugin_target" && ! -L "$plugin_target" ]]; then
+      mv "$backup_entry" "$plugin_target" || true
+    fi
+    backup_entry=""
+    backup_target=""
+    if [[ -n "$backup_dir" && -d "$backup_dir" ]]; then
+      rm -rf -- "$backup_dir"
+    fi
+    backup_dir=""
+    fail "Failed to install $target_name into $plugin_target"
+  fi
   staging=""
+  backup_entry=""
+  backup_target=""
+  if [[ -n "$backup_dir" && -d "$backup_dir" ]]; then
+    rm -rf -- "$backup_dir"
+  fi
+  backup_dir=""
 
   printf 'Installed %s provider at %s\n' "$display_name" "$plugin_target"
   printf 'Restart Hermes and run /model, then pick "%s".\n' "$display_name"

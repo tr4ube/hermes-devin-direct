@@ -26,7 +26,8 @@ class DevinDirectError(RuntimeError):
 class DevinCLIMissingError(DevinDirectError):
     """The Devin CLI executable could not be found."""
 
-    status_code = 503
+    # Use 424 (< 500) so Hermes' streaming 5xx unmask probe never re-runs a missing CLI non-streaming.
+    status_code = 424
 
 
 class DevinAuthError(DevinDirectError):
@@ -50,7 +51,8 @@ class DevinRateLimitError(DevinDirectError):
 class DevinTimeoutError(DevinDirectError, TimeoutError):
     """Timed out waiting for Devin to respond."""
 
-    status_code = 504
+    # Use 408 Request Timeout (< 500) so Hermes' streaming 5xx unmask probe does not double a 300s timeout to 600s.
+    status_code = 408
 
 
 class DevinCancelledError(DevinDirectError):
@@ -76,7 +78,10 @@ def classify_api_error(error: BaseException, **_: Any) -> dict[str, Any] | None:
     if name == "DevinAuthError":
         return {"reason": "auth", "retryable": False, "should_fallback": False}
     if name == "DevinCLIMissingError":
-        return {"reason": "overloaded", "retryable": False, "should_fallback": True}
+        # Avoid FailoverReason.overloaded (in Hermes' RETRYABLE_CLIENT_REASONS, which retries with
+        # backoff and renders misleading "overloaded" copy). "unknown" + retryable=False fails fast,
+        # triggers immediate fallback if configured, and preserves the missing-CLI install hint.
+        return {"reason": "unknown", "retryable": False, "should_fallback": True}
     if name == "DevinRefusalError":
         return {"reason": "content_policy_blocked", "retryable": False, "should_fallback": True}
     if name == "DevinRateLimitError":

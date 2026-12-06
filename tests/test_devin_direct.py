@@ -522,12 +522,12 @@ def test_async_create_and_stream_work_inside_event_loop(direct_module, fake_dire
 
 
 def test_errors_carry_clear_messages_and_status_codes(direct_module, fake_direct_devin, monkeypatch, tmp_path):
-    # Missing CLI -> 503
+    # Missing CLI -> 424 (< 500 to avoid Hermes streaming 5xx unmask double-run)
     missing = tmp_path / "no-such-devin"
     c_missing = direct_module.devin_direct.create_client(command=str(missing))
     with pytest.raises(direct_module.DevinCLIMissingError) as exc_missing:
         c_missing.chat.completions.create(model="swe-2-1-medium", messages=[{"role": "user", "content": "hi"}], timeout=5)
-    assert exc_missing.value.status_code == 503
+    assert exc_missing.value.status_code == 424
     assert "cli.devin.ai" in str(exc_missing.value)
     c_missing.close()
 
@@ -556,11 +556,11 @@ def test_errors_carry_clear_messages_and_status_codes(direct_module, fake_direct
     assert exc_rl.value.status_code == 429
     c_rl.close()
 
-    # Timeout -> 504 (and isinstance TimeoutError)
+    # Timeout -> 408 (< 500 to avoid Hermes streaming 5xx unmask doubling 300s to 600s, and isinstance TimeoutError)
     c_to = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path))
     with pytest.raises(direct_module.DevinTimeoutError) as exc_to:
         c_to.chat.completions.create(model="swe-2-1-medium", messages=[{"role": "user", "content": "SLEEP:3"}], timeout=0.4)
-    assert exc_to.value.status_code == 504
+    assert exc_to.value.status_code == 408
     assert isinstance(exc_to.value, TimeoutError)
     c_to.close()
 
@@ -602,6 +602,31 @@ def test_hermes_loads_devin_direct_alongside_devin_acp(hermes_root, fake_direct_
     )
     assert kwargs["model"] == "swe-2-1-high"
     assert kwargs["hermes_session_id"] == "hermes-sess-1"
+    assert not kwargs.get("hermes_auxiliary")
+
+    # Main transport without session_id must NOT be flagged auxiliary (so the client still reuses sessions).
+    idless_main_kwargs = ChatCompletionsTransport().build_kwargs(
+        "swe-2.1",
+        [{"role": "user", "content": "ping"}],
+        provider_profile=direct_profile,
+        session_id=None,
+        cache_scope_id=None,
+        timeout=15,
+    )
+    assert "hermes_session_id" not in idless_main_kwargs
+    assert not idless_main_kwargs.get("hermes_auxiliary")
+
+    # Auxiliary client path must be flagged hermes_auxiliary=True so one-shot calls close immediately.
+    from agent.auxiliary_client import _build_call_kwargs
+
+    aux_kwargs = _build_call_kwargs(
+        "devin-direct",
+        "swe-2-1-medium",
+        [{"role": "user", "content": "summarize title"}],
+        task="title",
+    )
+    assert aux_kwargs.get("hermes_auxiliary") is True
+    assert "hermes_session_id" not in aux_kwargs
 
     client = direct_profile.create_client(command=str(fake_direct_devin.path))
     try:
@@ -769,7 +794,7 @@ def test_different_session_id_does_not_terminate_parked_session(direct_module, f
         client.close()
 
 
-def test_idless_request_is_ephemeral_and_does_not_touch_existing_sessions(direct_module, fake_direct_devin):
+def test_auxiliary_request_is_ephemeral_and_does_not_touch_existing_sessions(direct_module, fake_direct_devin):
     client = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path), idle_timeout=60.0)
     try:
         tools = [_sample_tool("terminal")]
@@ -777,27 +802,34 @@ def test_idless_request_is_ephemeral_and_does_not_touch_existing_sessions(direct
             {"role": "system", "content": "SYS"},
             {"role": "user", "content": 'CALL_TOOL:terminal:{"command":"date"}'},
         ]
+        # Seed both a named parked session and an id-less persistent parked session.
         client.chat.completions.create(
             model="swe-2-1-medium", messages=parked_msgs, tools=tools, hermes_session_id="conv-A", timeout=15
         )
-        sess_a = next(s for s in client.active_sessions() if s.hermes_session_id == "conv-A")
-
-        # ID-less greeting request (e.g., title generation) runs disposable and closes immediately.
-        greet = [{"role": "user", "content": "にゃっほ〜"}]
-        r_aux1 = client.chat.completions.create(model="swe-2-1-medium", messages=greet, timeout=15)
-        assert "turn=1" in r_aux1.choices[0].message.content
-        assert [s.hermes_session_id for s in client.active_sessions()] == ["conv-A"]
-
-        # ID-less request with the same system+message as parked conv-A must neither reuse nor kill conv-A,
-        # and even if it produces tool_calls it cleans up its own disposable process immediately.
-        r_aux_tool = client.chat.completions.create(
+        client.chat.completions.create(
             model="swe-2-1-medium", messages=parked_msgs, tools=tools, timeout=15
         )
-        assert r_aux_tool.choices[0].finish_reason == "tool_calls"
-        assert sess_a.alive()
-        assert [s.hermes_session_id for s in client.active_sessions()] == ["conv-A"]
+        sess_named = next(s for s in client.active_sessions() if s.hermes_session_id == "conv-A")
+        sess_idless = next(s for s in client.active_sessions() if s.hermes_session_id is None)
 
-        # ID-less follow-up with matching prior assistant text must still start fresh (turn=1) and close immediately.
+        # Explicit hermes_auxiliary=True request runs disposable and closes immediately.
+        greet = [{"role": "user", "content": "にゃっほ〜"}]
+        r_aux1 = client.chat.completions.create(
+            model="swe-2-1-medium", messages=greet, hermes_auxiliary=True, timeout=15
+        )
+        assert "turn=1" in r_aux1.choices[0].message.content
+        assert {s.pid for s in client.active_sessions()} == {sess_named.pid, sess_idless.pid}
+
+        # Auxiliary request with identical system+message as parked sessions must neither reuse nor evict them,
+        # and even if it produces tool_calls it closes its own disposable process immediately.
+        r_aux_tool = client.chat.completions.create(
+            model="swe-2-1-medium", messages=parked_msgs, tools=tools, hermes_auxiliary=True, timeout=15
+        )
+        assert r_aux_tool.choices[0].finish_reason == "tool_calls"
+        assert sess_named.alive() and sess_idless.alive()
+        assert {s.pid for s in client.active_sessions()} == {sess_named.pid, sess_idless.pid}
+
+        # Auxiliary follow-up with matching prior assistant text still starts fresh (turn=1) and closes immediately.
         r_aux2 = client.chat.completions.create(
             model="swe-2-1-medium",
             messages=[
@@ -805,6 +837,7 @@ def test_idless_request_is_ephemeral_and_does_not_touch_existing_sessions(direct
                 {"role": "assistant", "content": r_aux1.choices[0].message.content},
                 {"role": "user", "content": "followup"},
             ],
+            hermes_auxiliary=True,
             timeout=15,
         )
         assert "turn=1" in r_aux2.choices[0].message.content
@@ -813,9 +846,270 @@ def test_idless_request_is_ephemeral_and_does_not_touch_existing_sessions(direct
         assert aux1_pid != aux2_pid
         assert not _pid_alive(aux1_pid)
         assert not _pid_alive(aux2_pid)
-        assert [s.hermes_session_id for s in client.active_sessions()] == ["conv-A"]
+        assert {s.pid for s in client.active_sessions()} == {sess_named.pid, sess_idless.pid}
     finally:
         client.close()
+
+
+def test_idless_reuses_same_process_across_turns_and_parked_tools(direct_module, fake_direct_devin):
+    client = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path), idle_timeout=60.0)
+    try:
+        tools = [_sample_tool("terminal")]
+        sys_msg = {"role": "system", "content": "IDLESS_SYSTEM_PROMPT_MARKER"}
+        u1 = {"role": "user", "content": "first message without session id"}
+
+        # Turn 1 (no hermes_session_id)
+        r1 = client.chat.completions.create(
+            model="swe-2-1-medium", messages=[sys_msg, u1], tools=tools, timeout=15
+        )
+        assert "turn=1" in r1.choices[0].message.content
+        assert len(client.active_sessions()) == 1
+        pid1 = client.active_sessions()[0].pid
+        a1 = {"role": "assistant", "content": r1.choices[0].message.content}
+
+        # Turn 2 (no hermes_session_id) -> reuses exact same PID and sends ONLY delta!
+        u2 = {"role": "user", "content": "second message without session id"}
+        r2 = client.chat.completions.create(
+            model="swe-2-1-medium", messages=[sys_msg, u1, a1, u2], tools=tools, timeout=15
+        )
+        assert "turn=2" in r2.choices[0].message.content
+        assert len(client.active_sessions()) == 1
+        assert client.active_sessions()[0].pid == pid1
+        a2 = {"role": "assistant", "content": r2.choices[0].message.content}
+
+        # Turn 3 (no hermes_session_id) -> parks on tool_calls, then resumes exact same parked turn & PID!
+        u3 = {"role": "user", "content": 'CALL_TOOL:terminal:{"command":"date"}'}
+        r3 = client.chat.completions.create(
+            model="swe-2-1-medium", messages=[sys_msg, u1, a1, u2, a2, u3], tools=tools, timeout=15
+        )
+        assert r3.choices[0].finish_reason == "tool_calls"
+        tc = r3.choices[0].message.tool_calls[0]
+        assert tc.function.name == "terminal"
+        assert client.active_sessions()[0].pid == pid1
+        assert client.active_sessions()[0].is_parked is True
+
+        a3 = {"role": "assistant", "content": r3.choices[0].message.content, "tool_calls": [tc.model_dump()]}
+        t3 = {"role": "tool", "tool_call_id": tc.id, "content": "Sun Dec 6 10:00:00 JST 2026"}
+        r4 = client.chat.completions.create(
+            model="swe-2-1-medium", messages=[sys_msg, u1, a1, u2, a2, u3, a3, t3], tools=tools, timeout=15
+        )
+        assert r4.choices[0].finish_reason == "stop"
+        assert r4.choices[0].message.content == "tool_output=Sun Dec 6 10:00:00 JST 2026"
+        assert len(client.active_sessions()) == 1
+        assert client.active_sessions()[0].pid == pid1
+
+        ev = _events(fake_direct_devin.log)
+        spawns = [e for e in ev if e.get("event") == "spawn"]
+        prompts = [e for e in ev if e.get("event") == "prompt"]
+        assert len(spawns) == 1
+        assert len(prompts) == 3  # Turn 1, Turn 2, Turn 3 (tool result resumed parked Turn 3!)
+        assert all(p["pid"] == pid1 for p in prompts)
+        assert "IDLESS_SYSTEM_PROMPT_MARKER" in prompts[0]["text"]
+        assert "IDLESS_SYSTEM_PROMPT_MARKER" not in prompts[1]["text"]
+        assert prompts[1]["text"].strip() == "second message without session id"
+    finally:
+        client.close()
+
+
+def test_idless_concurrent_conversations_do_not_kill_or_corrupt_parked_session(direct_module, fake_direct_devin):
+    client = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path), idle_timeout=60.0)
+    try:
+        tools = [_sample_tool("terminal")]
+        shared_msgs = [
+            {"role": "system", "content": "You are Hermes."},
+            {"role": "user", "content": 'CALL_TOOL:terminal:{"command":"date"}'},
+        ]
+
+        # Conversation A starts without hermes_session_id and parks on tool_calls.
+        r_a1 = client.chat.completions.create(
+            model="swe-2-1-medium", messages=shared_msgs, tools=tools, timeout=15
+        )
+        assert r_a1.choices[0].finish_reason == "tool_calls"
+        tc_a = r_a1.choices[0].message.tool_calls[0]
+        sess_a = client.active_sessions()[0]
+        pid_a = sess_a.pid
+
+        # Conversation B starts on the SAME client without hermes_session_id using the EXACT same prompt.
+        r_b1 = client.chat.completions.create(
+            model="swe-2-1-medium", messages=shared_msgs, tools=tools, timeout=15
+        )
+        assert r_b1.choices[0].finish_reason == "tool_calls"
+        tc_b = r_b1.choices[0].message.tool_calls[0]
+        assert tc_b.id != tc_a.id
+        assert len(client.active_sessions()) == 2
+        assert sess_a.alive()
+        assert sess_a.is_parked
+        sess_b = next(s for s in client.active_sessions() if s.pid != pid_a)
+        pid_b = sess_b.pid
+
+        # Conversation A resumes its original parked turn on pid_a without touching B.
+        r_a2 = client.chat.completions.create(
+            model="swe-2-1-medium",
+            messages=[
+                *shared_msgs,
+                {"role": "assistant", "content": r_a1.choices[0].message.content, "tool_calls": [tc_a.model_dump()]},
+                {"role": "tool", "tool_call_id": tc_a.id, "content": "IDLESS_A_DATE"},
+            ],
+            tools=tools,
+            timeout=15,
+        )
+        assert r_a2.choices[0].finish_reason == "stop"
+        assert r_a2.choices[0].message.content == "tool_output=IDLESS_A_DATE"
+        assert sess_a.pid == pid_a and sess_a.turn_count == 1
+        assert sess_b.alive() and sess_b.is_parked
+
+        # Conversation B resumes its original parked turn on pid_b.
+        r_b2 = client.chat.completions.create(
+            model="swe-2-1-medium",
+            messages=[
+                *shared_msgs,
+                {"role": "assistant", "content": r_b1.choices[0].message.content, "tool_calls": [tc_b.model_dump()]},
+                {"role": "tool", "tool_call_id": tc_b.id, "content": "IDLESS_B_DATE"},
+            ],
+            tools=tools,
+            timeout=15,
+        )
+        assert r_b2.choices[0].finish_reason == "stop"
+        assert r_b2.choices[0].message.content == "tool_output=IDLESS_B_DATE"
+        assert sess_b.pid == pid_b and sess_b.turn_count == 1
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("change_kind", ["history_edit", "compaction", "model_change", "system_change"])
+def test_idless_rebuilds_cleanly_on_compaction_model_or_system_change(direct_module, fake_direct_devin, change_kind):
+    client = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path), idle_timeout=60.0)
+    try:
+        sys_msg = {"role": "system", "content": "SYS_A"}
+        u1 = {"role": "user", "content": "hello"}
+        r1 = client.chat.completions.create(model="swe-2-1-medium", messages=[sys_msg, u1], timeout=15)
+        a1 = {"role": "assistant", "content": r1.choices[0].message.content}
+        first_pid = client.active_sessions()[0].pid
+
+        if change_kind == "history_edit":
+            next_msgs = [sys_msg, {"role": "user", "content": "hello EDITED"}, a1, {"role": "user", "content": "next"}]
+            next_model = "swe-2-1-medium"
+        elif change_kind == "compaction":
+            next_msgs = [sys_msg, {"role": "user", "content": "[Compacted summary]"}, {"role": "user", "content": "next"}]
+            next_model = "swe-2-1-medium"
+        elif change_kind == "model_change":
+            next_msgs = [sys_msg, u1, a1, {"role": "user", "content": "next"}]
+            next_model = "swe-2-1-high"
+        else:
+            next_msgs = [{"role": "system", "content": "SYS_B"}, u1, a1, {"role": "user", "content": "next"}]
+            next_model = "swe-2-1-medium"
+
+        r2 = client.chat.completions.create(model=next_model, messages=next_msgs, timeout=15)
+        assert "turn=1" in r2.choices[0].message.content
+        second_pid = int(r2.choices[0].message.content.split("pid=", 1)[1].split()[0])
+        assert second_pid != first_pid
+    finally:
+        client.close()
+
+
+def test_idless_persistent_sessions_respect_max_sessions_and_idle_timeout(direct_module, fake_direct_devin):
+    # 1. max_sessions bounds id-less persistent sessions and evicts non-parked oldest before parked.
+    client = direct_module.devin_direct.create_client(
+        command=str(fake_direct_devin.path), idle_timeout=60.0, max_sessions=2
+    )
+    try:
+        tools = [_sample_tool("terminal")]
+        # Session 1 (oldest): parked id-less session.
+        r_parked = client.chat.completions.create(
+            model="swe-2-1-medium",
+            messages=[{"role": "user", "content": 'CALL_TOOL:terminal:{"command":"date"}'}],
+            tools=tools,
+            timeout=15,
+        )
+        assert r_parked.choices[0].finish_reason == "tool_calls"
+        parked_sess = client.active_sessions()[0]
+        parked_pid = parked_sess.pid
+
+        # Session 2 (newer): idle non-parked id-less session.
+        client.chat.completions.create(
+            model="swe-2-1-medium",
+            messages=[{"role": "user", "content": "idle one"}],
+            timeout=15,
+        )
+        idle_sess = next(s for s in client.active_sessions() if s.pid != parked_pid)
+        idle_pid = idle_sess.pid
+        assert len(client.active_sessions()) == 2
+
+        # Session 3 exceeds max_sessions=2 -> must evict the non-parked session, keeping parked_sess alive!
+        r3 = client.chat.completions.create(
+            model="swe-2-1-medium",
+            messages=[{"role": "user", "content": "third fresh conversation"}],
+            timeout=15,
+        )
+        third_pid = int(r3.choices[0].message.content.split("pid=", 1)[1].split()[0])
+        active_pids = {s.pid for s in client.active_sessions()}
+        assert len(active_pids) == 2
+        assert parked_pid in active_pids
+        assert third_pid in active_pids
+        assert idle_pid not in active_pids
+        assert parked_sess.alive()
+        assert not _pid_alive(idle_pid)
+    finally:
+        client.close()
+
+    # 2. idle_timeout automatically reaps idle id-less persistent sessions.
+    reap_client = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path), idle_timeout=0.25)
+    try:
+        reap_client.chat.completions.create(
+            model="swe-2-1-medium",
+            messages=[{"role": "user", "content": "idle idless reap"}],
+            timeout=15,
+        )
+        sessions = reap_client.active_sessions()
+        assert len(sessions) == 1
+        pid = sessions[0].pid
+        assert _pid_alive(pid)
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and reap_client.active_sessions():
+            time.sleep(0.05)
+        assert reap_client.active_sessions() == []
+        time.sleep(0.1)
+        assert not _pid_alive(pid)
+    finally:
+        reap_client.close()
+
+
+def test_profile_build_api_kwargs_extras_distinguishes_main_and_auxiliary(direct_module):
+    profile = direct_module.devin_direct
+
+    # Main transport with session_id -> sets hermes_session_id, not auxiliary.
+    _, top_main = profile.build_api_kwargs_extras(
+        model="swe-2-1-medium",
+        supports_reasoning=False,
+        session_id="sess-main-1",
+        cache_scope_id=None,
+    )
+    assert top_main.get("hermes_session_id") == "sess-main-1"
+    assert "hermes_auxiliary" not in top_main
+
+    # Main transport with session_id=None and cache_scope_id=None -> NOT auxiliary (persists in client).
+    _, top_main_idless = profile.build_api_kwargs_extras(
+        model="swe-2-1-medium",
+        supports_reasoning=False,
+        session_id=None,
+        cache_scope_id=None,
+    )
+    assert "hermes_session_id" not in top_main_idless
+    assert "hermes_auxiliary" not in top_main_idless
+
+    # Auxiliary client path (supports_reasoning present, no session_id/cache_scope_id) -> hermes_auxiliary=True.
+    _, top_aux = profile.build_api_kwargs_extras(
+        model="swe-2-1-medium",
+        supports_reasoning=False,
+        base_url="process://devin-direct",
+    )
+    assert top_aux.get("hermes_auxiliary") is True
+    assert "hermes_session_id" not in top_aux
+
+    # Explicit task kwarg -> hermes_auxiliary=True.
+    _, top_task = profile.build_api_kwargs_extras(model="swe-2-1-medium", task="title")
+    assert top_task.get("hermes_auxiliary") is True
 
 
 def test_cancel_after_tool_calls_releases_parked_handler_and_kills_process(direct_module, fake_direct_devin):
