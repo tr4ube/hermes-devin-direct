@@ -472,3 +472,57 @@ def test_install_sh_cleanly_replaces_existing_plugin_on_success(tmp_path):
     assert (plugin_target / "errors.py").is_file()
     parent_entries = [p.name for p in plugin_target.parent.iterdir()]
     assert parent_entries == ["devin-direct"]
+
+
+def test_install_sh_preserves_backup_and_reports_path_when_rollback_also_fails(tmp_path):
+    hermes_home = tmp_path / "hermes-home"
+    plugin_target = hermes_home / "plugins" / "model-providers" / "devin-direct"
+    plugin_target.mkdir(parents=True)
+    (plugin_target / "__init__.py").write_text("# WORKING_BACKUP_SENTINEL\n", encoding="utf-8")
+
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    fake_devin = fake_bin / "devin"
+    fake_devin.write_text("#!/usr/bin/env bash\necho 'Logged in as tester'\n", encoding="utf-8")
+    fake_devin.chmod(0o755)
+
+    # First `mv` (target -> backup) succeeds; second (staging -> target) AND third (backup -> target) both fail!
+    real_mv = shutil.which("mv") or "/bin/mv"
+    mv_counter = tmp_path / "mv-count"
+    fake_mv = fake_bin / "mv"
+    fake_mv.write_text(
+        f"#!/usr/bin/env bash\n"
+        f"count=0\n"
+        f"[[ -f '{mv_counter}' ]] && count=$(cat '{mv_counter}')\n"
+        f"count=$((count + 1))\n"
+        f"printf '%s' \"$count\" > '{mv_counter}'\n"
+        f"if [[ \"$count\" -ge 2 ]]; then\n"
+        f"  echo 'simulated mv failure' >&2\n"
+        f"  exit 1\n"
+        f"fi\n"
+        f"exec '{real_mv}' \"$@\"\n",
+        encoding="utf-8",
+    )
+    fake_mv.chmod(0o755)
+
+    env = dict(os.environ)
+    env["HERMES_HOME"] = str(hermes_home)
+    env["HERMES_DEVIN_DIRECT_COMMAND"] = str(fake_devin)
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+
+    proc = subprocess.run(
+        ["bash", str(INSTALL_SH), "--direct"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "rollback failed" in proc.stderr
+    assert "preserved at" in proc.stderr
+    # Backup directory MUST still exist with the original working plugin intact.
+    bak_dirs = [p for p in plugin_target.parent.iterdir() if ".devin-direct.bak." in p.name]
+    assert len(bak_dirs) == 1
+    preserved_init = bak_dirs[0] / "devin-direct" / "__init__.py"
+    assert preserved_init.is_file()
+    assert "WORKING_BACKUP_SENTINEL" in preserved_init.read_text(encoding="utf-8")

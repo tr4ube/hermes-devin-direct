@@ -649,20 +649,26 @@ def build_fresh_prompt_blocks(
 
     # Multi-turn history replay (e.g., after compaction, edit, model switch, or crash).
     # Preserve every ACP image block in all user and tool messages in exact order,
-    # keeping each image associated with its enclosing User / Tool result block.
+    # accumulating adjacent text fragments linearly to avoid O(n^2) string copying.
     history_blocks: list[dict[str, Any]] = []
+    pending_texts: list[str] = []
+
+    def _flush_pending_texts() -> None:
+        if pending_texts:
+            history_blocks.append({"type": "text", "text": "\n\n".join(pending_texts)})
+            pending_texts.clear()
+
     for msg in raw_history:
         msg_blocks = _render_message_with_images(msg)
         if not msg_blocks:
             continue
-        if history_blocks and history_blocks[-1].get("type") == "text" and msg_blocks[0].get("type") == "text":
-            history_blocks[-1] = {
-                "type": "text",
-                "text": f"{history_blocks[-1]['text']}\n\n{msg_blocks[0]['text']}",
-            }
-            history_blocks.extend(msg_blocks[1:])
-        else:
-            history_blocks.extend(msg_blocks)
+        for blk in msg_blocks:
+            if blk.get("type") == "text":
+                pending_texts.append(str(blk.get("text") or ""))
+            else:
+                _flush_pending_texts()
+                history_blocks.append(blk)
+    _flush_pending_texts()
 
     blocks: list[dict[str, Any]] = []
     if header_parts:
@@ -932,6 +938,9 @@ class _ActiveRequest:
         try:
             self.emit_stats()
         finally:
+            with self.lock:
+                self._raw_tools = None
+                self._raw_messages = None
             with self.client._lock:
                 self.client._requests.discard(self)
                 if session is not None:
@@ -943,6 +952,14 @@ class _ActiveRequest:
                 session.close()
 
 
+def _finalize_abandoned_stream(request: _ActiveRequest) -> None:
+    """GC finalizer for unclosed/abandoned ``Stream`` instances (holds no ref to stream)."""
+    with contextlib.suppress(Exception):
+        if not request.completed:
+            request.cancel()
+        request.finalize()
+
+
 class Stream:
     """OpenAI-compatible synchronous chunk iterator with safe early-close cancellation."""
 
@@ -951,6 +968,7 @@ class Stream:
         self._request = request
         self._advancing = threading.Lock()
         request.stream = weakref.ref(self)
+        self._finalizer = weakref.finalize(self, _finalize_abandoned_stream, request)
 
     def __iter__(self) -> Stream:
         return self
@@ -960,6 +978,7 @@ class Stream:
             return next(self._iterator)
 
     def close(self) -> None:
+        self._finalizer.detach()
         if not self._request.completed:
             self._request.cancel()
         if self._advancing.acquire(blocking=False):
@@ -1134,6 +1153,8 @@ class DevinDirectClient:
             client.reap_idle_sessions()
             with client._lock:
                 empty = not client._sessions
+                if empty and client._reaper_thread is threading.current_thread():
+                    client._reaper_thread = None
             del client
             if empty:
                 return

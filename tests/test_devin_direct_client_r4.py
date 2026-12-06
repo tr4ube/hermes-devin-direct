@@ -900,3 +900,83 @@ def test_stats_rejection_logs_warning_without_leaking_path_or_body(client_mod, t
         assert any("HERMES_DEVIN_DIRECT_STATS" in msg for msg in sym_warnings)
         assert all(secret_path_token not in msg for msg in sym_warnings)
         assert all(secret_body_token not in msg for msg in sym_warnings)
+
+
+# --- 9. Astra follow-ups: abandoned stream GC, reaper race, linear replay ----------------
+
+
+def test_abandoned_unstarted_streams_are_finalized_on_gc(direct_module, fake_direct_devin, monkeypatch):
+    monkeypatch.delenv("HERMES_DEVIN_DIRECT_STATS", raising=False)
+    client = direct_module.devin_direct.create_client(command=str(fake_direct_devin.path))
+    try:
+        for idx in range(4):
+            s = client.chat.completions.create(
+                model="swe-2-1-medium",
+                messages=[{"role": "user", "content": ("X" * 100_000) + str(idx)}],
+                tools=[_sample_tool("terminal")],
+                stream=True,
+                timeout=15,
+            )
+            del s
+        gc.collect()
+        assert len(client._requests) == 0
+    finally:
+        client.close()
+
+
+def test_reaper_clears_thread_ref_under_lock_so_next_session_restarts_reaper(
+    direct_module, fake_direct_devin
+):
+    def _wait_until(predicate, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.02)
+        return bool(predicate())
+
+    client = direct_module.devin_direct.create_client(
+        command=str(fake_direct_devin.path),
+        idle_timeout=0.1,
+    )
+    try:
+        r1 = client.chat.completions.create(
+            model="swe-2-1-medium",
+            messages=[{"role": "user", "content": "first"}],
+            hermes_session_id="sess-reap-1",
+            timeout=15,
+        )
+        assert r1.choices[0].finish_reason == "stop"
+        first_reaper = client._reaper_thread
+        assert first_reaper is not None
+
+        # Wait for the idle session to be reaped and the reaper thread to exit cleanly.
+        assert _wait_until(lambda: not first_reaper.is_alive() and client._reaper_thread is None, timeout=3.0)
+
+        # Spawn a new session; _ensure_reaper must start a fresh reaper that reaps it too.
+        r2 = client.chat.completions.create(
+            model="swe-2-1-medium",
+            messages=[{"role": "user", "content": "second"}],
+            hermes_session_id="sess-reap-2",
+            timeout=15,
+        )
+        assert r2.choices[0].finish_reason == "stop"
+        assert client._reaper_thread is not None
+        assert client._reaper_thread is not first_reaper
+        assert _wait_until(lambda: len(client.active_sessions()) == 0, timeout=3.0)
+    finally:
+        client.close()
+
+
+def test_fresh_text_replay_scales_linearly_for_large_history(client_mod):
+    chunk = "A" * 1024
+    raw_history = [{"role": "user" if i % 2 == 0 else "assistant", "content": f"{i}:{chunk}"} for i in range(1500)]
+    t0 = time.monotonic()
+    blocks = client_mod.build_fresh_prompt_blocks("SYS", raw_history, [], None)
+    elapsed = time.monotonic() - t0
+    assert len(blocks) == 1
+    assert blocks[0]["type"] == "text"
+    assert "0:" + chunk in blocks[0]["text"]
+    assert "1499:" + chunk in blocks[0]["text"]
+    # Linear join easily finishes in tens of milliseconds (vs hundreds of ms for quadratic copying).
+    assert elapsed < 0.5

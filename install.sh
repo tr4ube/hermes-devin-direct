@@ -64,10 +64,14 @@ backup_target=""
 backup_entry=""
 
 cleanup() {
+  local restore_failed=0
   if [[ -n "$backup_entry" && ( -e "$backup_entry" || -L "$backup_entry" ) && -n "$backup_target" && ! -e "$backup_target" && ! -L "$backup_target" ]]; then
-    mv "$backup_entry" "$backup_target" 2>/dev/null || true
+    if ! mv "$backup_entry" "$backup_target"; then
+      restore_failed=1
+      printf 'hermes-devin: warning: failed to restore backup to %s; preserved at %s\n' "$backup_target" "$backup_entry" >&2
+    fi
   fi
-  if [[ -n "$backup_dir" && -d "$backup_dir" ]]; then
+  if [[ "$restore_failed" == 0 && -n "$backup_dir" && -d "$backup_dir" ]]; then
     rm -rf -- "$backup_dir"
   fi
   if [[ -n "$staging" && -d "$staging" ]]; then
@@ -166,8 +170,23 @@ install_one() {
   fi
 
   if ! mv "$staging" "$plugin_target"; then
+    local saved_backup="$backup_entry"
     if [[ -n "$backup_entry" && ( -e "$backup_entry" || -L "$backup_entry" ) && ! -e "$plugin_target" && ! -L "$plugin_target" ]]; then
-      mv "$backup_entry" "$plugin_target" || true
+      if mv "$backup_entry" "$plugin_target"; then
+        backup_entry=""
+        backup_target=""
+        if [[ -n "$backup_dir" && -d "$backup_dir" ]]; then
+          rm -rf -- "$backup_dir"
+        fi
+        backup_dir=""
+        fail "Failed to install $target_name into $plugin_target (restored previous installation)"
+      else
+        # Preserve backup_dir untouched so the user can recover manually.
+        backup_entry=""
+        backup_target=""
+        backup_dir=""
+        fail "Failed to install $target_name into $plugin_target and rollback failed; previous plugin preserved at $saved_backup"
+      fi
     fi
     backup_entry=""
     backup_target=""
